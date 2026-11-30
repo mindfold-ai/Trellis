@@ -6,6 +6,11 @@ export default defineConfig({
     include: ["test/**/*.test.ts"],
     exclude: ["third/**", "node_modules/**"],
     setupFiles: ["./test/setup.ts"],
+    server: {
+      deps: {
+        inline: ["zod"],
+      },
+    },
     coverage: {
       provider: "v8",
       reporter: ["text", "html", "json-summary"],

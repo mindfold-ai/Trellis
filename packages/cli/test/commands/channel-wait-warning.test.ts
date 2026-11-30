@@ -188,24 +188,27 @@ describe("channelWait kind union (CLI)", () => {
     const previous = process.exitCode;
     process.exitCode = 0;
 
-    const waiter = channelWait("wait-warn-default", {
-      as: "main",
-      from: "supervisor:worker",
-      timeoutMs: 150, // short — we expect timeout
-    });
+    try {
+      const waiter = channelWait("wait-warn-default", {
+        as: "main",
+        from: "supervisor:worker",
+        timeoutMs: 150, // short — we expect timeout
+      });
 
-    appendSoon("wait-warn-default", {
-      kind: "supervisor_warning",
-      by: "supervisor:worker",
-      worker: "worker",
-      reason: "approaching_timeout",
-      timeout_ms: 60_000,
-      remaining_ms: 30_000,
-    });
+      appendSoon("wait-warn-default", {
+        kind: "supervisor_warning",
+        by: "supervisor:worker",
+        worker: "worker",
+        reason: "approaching_timeout",
+        timeout_ms: 60_000,
+        remaining_ms: 30_000,
+      });
 
-    await waiter;
-    expect(process.exitCode).toBe(124);
-    process.exitCode = previous;
+      await waiter;
+      expect(process.exitCode).toBe(124);
+    } finally {
+      process.exitCode = previous ?? 0;
+    }
   });
 
   it("explicit --kind supervisor_warning wakes on the warning", async () => {
