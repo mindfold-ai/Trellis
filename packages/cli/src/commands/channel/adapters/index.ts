@@ -20,6 +20,14 @@ import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 
 import {
+  buildAgyArgs,
+  createAgyCtx,
+  encodeAgyInterruptMessage,
+  encodeAgyUserMessage,
+  parseAgyLine,
+  type AgyCtx,
+} from "./agy.js";
+import {
   buildClaudeArgs,
   encodeClaudeInterruptMessage,
   encodeClaudeUserMessage,
@@ -185,6 +193,40 @@ const codexAdapter: WorkerAdapter<CodexCtx> = {
   },
 };
 
+/** Antigravity CLI (`agy`) adapter — NDJSON stream-json over stdio. */
+const agyAdapter: WorkerAdapter<AgyCtx> = {
+  provider: "agy",
+  buildArgs(view) {
+    return buildAgyArgs({
+      model: view.model,
+      resumeSessionId: view.resume,
+    });
+  },
+  createCtx() {
+    return createAgyCtx();
+  },
+  async handshake({ ctx, view }) {
+    const trimmed = view.systemPrompt.trim();
+    ctx.systemPrompt = trimmed.length > 0 ? trimmed : undefined;
+    if (view.resume) {
+      ctx.systemPromptSent = true;
+    }
+    ctx.ready = true;
+  },
+  isReady(ctx) {
+    return ctx.ready;
+  },
+  parseLine(line, ctx) {
+    return parseAgyLine(line, ctx);
+  },
+  encodeUserMessage(text, ctx) {
+    return encodeAgyUserMessage(text, ctx);
+  },
+  encodeInterruptMessage(text, ctx) {
+    return encodeAgyInterruptMessage(text, ctx);
+  },
+};
+
 /**
  * Single source of truth for known providers. Adding a new adapter:
  *   1. write `adapters/<name>.ts`
@@ -194,6 +236,7 @@ const codexAdapter: WorkerAdapter<CodexCtx> = {
 const REGISTRY = {
   claude: claudeAdapter,
   codex: codexAdapter,
+  agy: agyAdapter,
 } as const;
 
 export type Provider = keyof typeof REGISTRY;
