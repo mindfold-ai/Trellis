@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
+import os from "node:os";
+import { execFileSync, execSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -61,6 +63,39 @@ describe("codex getAllAgents", () => {
 });
 
 describe("codex native sub-agent hooks", () => {
+  it("runs the installed hooks from a nested working directory", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis codex hooks "));
+    try {
+      execFileSync("git", ["init", "--quiet"], { cwd: root });
+      const scripts = path.join(root, ".codex", "hooks");
+      const nested = path.join(root, "src", "nested");
+      fs.mkdirSync(scripts, { recursive: true });
+      fs.mkdirSync(nested, { recursive: true });
+      const hooks = JSON.parse(getHooksConfig()).hooks;
+      for (const [event, script] of [
+        ["UserPromptSubmit", "inject-workflow-state.py"],
+        ["SubagentStart", "inject-subagent-context.py"],
+      ] as const) {
+        fs.writeFileSync(
+          path.join(scripts, script),
+          'import sys\nprint("' + event + ':" + sys.stdin.read())\n',
+        );
+        const command = hooks[event][0].hooks[0].command.replace(
+          "{{PYTHON_CMD}}",
+          process.platform === "win32" ? "python" : "python3",
+        );
+        const output = execSync(command, {
+          cwd: nested,
+          input: "fixture",
+          encoding: "utf8",
+        });
+        expect(output.trim()).toBe(event + ":fixture");
+      }
+    } finally {
+      fs.rmSync(root, { force: true, recursive: true });
+    }
+  });
+
   it("preserves main-session workflow injection and scopes SubagentStart to Trellis roles", () => {
     const config = JSON.parse(getHooksConfig()) as {
       hooks: Record<
