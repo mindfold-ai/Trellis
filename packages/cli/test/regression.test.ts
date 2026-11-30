@@ -12176,7 +12176,10 @@ describe("regression: a linked worktree inherits developer identity", () => {
   let worktreeDir: string;
 
   function git(cwd: string, ...args: string[]): void {
-    const proc = spawnSync("git", args, { cwd, encoding: "utf-8" });
+    const proc = spawnSync("git", ["-c", "safe.bareRepository=all", ...args], {
+      cwd,
+      encoding: "utf-8",
+    });
     if (proc.status !== 0) {
       throw new Error(`git ${args.join(" ")} failed: ${proc.stderr}`);
     }

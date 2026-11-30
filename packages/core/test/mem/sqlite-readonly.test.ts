@@ -8,11 +8,71 @@
  */
 
 import { describe, it, expect, afterAll, vi } from "vitest";
-import nodeFsDefault, * as nodeFs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import * as nodeFs from "node:fs";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 import { execFileSync } from "node:child_process";
+
+type PositionalReadSync = (
+  fd: number,
+  buffer: NodeJS.ArrayBufferView,
+  offset: number,
+  length: number,
+  position: nodeFs.ReadPosition | null,
+) => number;
+
+const fsHooks = vi.hoisted(() => ({
+  readSyncOverride: null as
+    | null
+    | ((
+        realReadSync: PositionalReadSync,
+        fd: number,
+        buffer: NodeJS.ArrayBufferView,
+        offset: number,
+        length: number,
+        position: nodeFs.ReadPosition | null,
+      ) => number),
+}));
+
+vi.mock("node:fs", async () => {
+  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const readSync = ((
+    fd: number,
+    buffer: NodeJS.ArrayBufferView,
+    offsetOrOpts?: number | nodeFs.ReadSyncOptions,
+    length?: number,
+    position?: nodeFs.ReadPosition | null,
+  ) => {
+    if (
+      fsHooks.readSyncOverride &&
+      typeof offsetOrOpts === "number" &&
+      typeof length === "number"
+    ) {
+      return fsHooks.readSyncOverride(
+        actual.readSync as PositionalReadSync,
+        fd,
+        buffer,
+        offsetOrOpts,
+        length,
+        position ?? null,
+      );
+    }
+    if (typeof offsetOrOpts === "number" && typeof length === "number") {
+      return actual.readSync(fd, buffer, offsetOrOpts, length, position ?? null);
+    }
+    return actual.readSync(
+      fd,
+      buffer,
+      typeof offsetOrOpts === "object" ? offsetOrOpts : undefined,
+    );
+  }) as typeof actual.readSync;
+  return {
+    ...actual,
+    default: { ...actual.default, readSync },
+    readSync,
+  };
+});
+
 import {
   openSqliteReadOnly,
   SqliteParseError,
@@ -253,19 +313,24 @@ describe.skipIf(SKIP)("sqlite-readonly parser", () => {
       schema: ["CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT)"],
       rows: { session: [{ id: "s1", title: "partial" }] },
     });
-    const readSync = nodeFs.readSync;
-    const readSpy = vi
-      .spyOn(nodeFsDefault, "readSync")
-      .mockImplementation((fd, buffer, offset, length, position) =>
-        readSync(
-          fd,
-          buffer,
-          offset,
-          Math.max(1, Math.ceil(length / 2)),
-          position,
-        ),
+    let partialCalls = 0;
+    fsHooks.readSyncOverride = (
+      realReadSync,
+      fd,
+      buffer,
+      offset,
+      length,
+      position,
+    ) => {
+      partialCalls += 1;
+      return realReadSync(
+        fd,
+        buffer,
+        offset,
+        Math.max(1, Math.ceil(length / 2)),
+        position,
       );
-    syncBuiltinESMExports();
+    };
 
     try {
       const db = openSqliteReadOnly(dbPath);
@@ -273,12 +338,12 @@ describe.skipIf(SKIP)("sqlite-readonly parser", () => {
         expect(db.scanTable("session")).toEqual([
           { id: "s1", title: "partial" },
         ]);
+        expect(partialCalls).toBeGreaterThan(0);
       } finally {
         db.close();
       }
     } finally {
-      readSpy.mockRestore();
-      syncBuiltinESMExports();
+      fsHooks.readSyncOverride = null;
     }
   });
 
@@ -288,22 +353,18 @@ describe.skipIf(SKIP)("sqlite-readonly parser", () => {
       rows: { session: [{ id: "s1" }] },
     });
     const db = openSqliteReadOnly(dbPath);
-    const readSpy = vi
-      .spyOn(nodeFsDefault, "readSync")
-      .mockImplementation(() => {
-        const error = new Error(
-          "simulated read failure",
-        ) as NodeJS.ErrnoException;
-        error.code = "EIO";
-        throw error;
-      });
-    syncBuiltinESMExports();
+    fsHooks.readSyncOverride = () => {
+      const error = new Error(
+        "simulated read failure",
+      ) as NodeJS.ErrnoException;
+      error.code = "EIO";
+      throw error;
+    };
 
     try {
       expect(() => db.listTables()).toThrow(SqliteParseError);
     } finally {
-      readSpy.mockRestore();
-      syncBuiltinESMExports();
+      fsHooks.readSyncOverride = null;
       db.close();
     }
   });
