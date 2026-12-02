@@ -5148,6 +5148,68 @@ print(json.dumps({
       });
     }
 
+    it("a ticket outranks an untargeted env var that another platform's entry claims", () => {
+      // Regression: a host whose only session variable is CLAUDE_SESSION_ID
+      // (CodeBuddy sets it as a compatibility alias) resolved through the
+      // `zcode` entry during the untargeted scan and produced
+      // `claude_<id>`, while the host's own hooks computed
+      // `<host>_<id>` from their _PROJECT_DIR marker. The pointer existed and
+      // `task.py current` worked, but every sub-agent hook looked under a
+      // different name and injected nothing.
+      //
+      // sessionEnv() strips CLAUDE_SESSION_ID, so no existing case in this
+      // suite can reach that path — this one has to set it explicitly.
+      setupTaskRepo();
+      const platform = declaringPlatforms[0];
+      const files = templatesFor(platform);
+      const hookPath = requireInstallPath(files, SHELL_HOOK, platform);
+      writeSharedHook(hookPath, SHELL_HOOK);
+
+      const command = `${pythonCmd} ./.trellis/scripts/task.py start .trellis/tasks/issue-106`;
+      const hookOutput = execSync(
+        `${pythonCmd} ${JSON.stringify(path.join(tmpDir, hookPath))}`,
+        {
+          cwd: tmpDir,
+          input: JSON.stringify({
+            session_id: "compat-alias-window",
+            cwd: tmpDir,
+            tool_name: "Bash",
+            tool_input: { command },
+          }),
+          encoding: "utf-8",
+          env: hookEnv(),
+        },
+      );
+      expect(hookOutput.trim()).toBe("");
+
+      const [ticketName] = fs.readdirSync(
+        path.join(tmpDir, ".trellis", ".runtime", "shell-tickets"),
+      );
+      const ticket = JSON.parse(
+        fs.readFileSync(
+          path.join(tmpDir, ".trellis", ".runtime", "shell-tickets", ticketName),
+          "utf-8",
+        ),
+      ) as { context_key: string };
+      expect(ticket.context_key).toBeTruthy();
+
+      // The compatibility alias is present and would win under the old
+      // ordering, because the `zcode` entry is the only one that claims it.
+      const startOutput = execSync(
+        `${pythonCmd} ${JSON.stringify(path.join(tmpDir, ".trellis", "scripts", "task.py"))} start ${JSON.stringify(".trellis/tasks/issue-106")}`,
+        {
+          cwd: tmpDir,
+          encoding: "utf-8",
+          env: { ...hookEnv(), CLAUDE_SESSION_ID: "compat-alias-window" },
+        },
+      );
+      expect(
+        startOutput,
+        "an untargeted env scan resolved a key the host's own hook would never read",
+      ).toContain(`Source: session:${ticket.context_key}`);
+      expect(startOutput).not.toContain("Source: session:claude_");
+    });
+
     it("a ticket from another session never resolves for this one", () => {
       setupTaskRepo();
       const platform = declaringPlatforms[0];

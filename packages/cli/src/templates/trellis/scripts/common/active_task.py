@@ -543,15 +543,22 @@ def resolve_context_key(
         if transcript_path:
             return _context_key(platform_name or "session", "transcript", transcript_path)
 
+    # Before the env scan on purpose. A ticket is written by a hook that runs
+    # in the host process, so it carries the host's own platform name, and it
+    # is narrowed to this repo and this exact `task.py` subcommand. The env
+    # scan below is untargeted when `platform_name` is None, so it can pick up
+    # a compatibility alias that some other platform's entry claims first —
+    # `CLAUDE_SESSION_ID` served by the zcode entry, for example — and return a
+    # key no hook of the actual host ever reads. Better evidence wins.
     if allow_environment_context:
+        ticket_context_key = _lookup_shell_ticket_context_key()
+        if ticket_context_key:
+            return ticket_context_key
+
         env_context_key = _lookup_env_context_key(platform_name)
         if env_context_key:
             return env_context_key
 
-    # Last in the chain on purpose: a platform that genuinely exports identity
-    # into the shell outranks a ticket, and no platform name gates the lookup.
-    if allow_environment_context:
-        return _lookup_shell_ticket_context_key()
     return None
 
 
