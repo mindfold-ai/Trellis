@@ -5210,6 +5210,93 @@ print(json.dumps({
       expect(startOutput).not.toContain("Source: session:claude_");
     });
 
+    it("a ticket never overrides the calling window's own exclusive identity", () => {
+      // Regression for the fix above overshooting. Tickets are not consumed on
+      // read, so a window that has just run `task.py start` leaves one behind
+      // for the next 30 seconds. A hookless window doing the same thing in that
+      // window would adopt the stale key and write its pointer into the OTHER
+      // window's session file — the neighbour's task silently repointed, and
+      // the caller left with no pointer at all.
+      //
+      // CODEX_THREAD_ID is set by exactly one platform, so a hit on it is the
+      // caller's own identity and has to win over any ticket. CLAUDE_SESSION_ID
+      // is the opposite case and is covered by the test above.
+      setupTaskRepo();
+      const platform = declaringPlatforms[0];
+      const files = templatesFor(platform);
+      const hookPath = requireInstallPath(files, SHELL_HOOK, platform);
+      writeSharedHook(hookPath, SHELL_HOOK);
+
+      const command = `${pythonCmd} ./.trellis/scripts/task.py start .trellis/tasks/issue-106`;
+      const hookOutput = execSync(
+        `${pythonCmd} ${JSON.stringify(path.join(tmpDir, hookPath))}`,
+        {
+          cwd: tmpDir,
+          input: JSON.stringify({
+            session_id: "neighbour-window",
+            cwd: tmpDir,
+            tool_name: "Bash",
+            tool_input: { command },
+          }),
+          encoding: "utf-8",
+          env: hookEnv(),
+        },
+      );
+      expect(hookOutput.trim()).toBe("");
+
+      const [ticketName] = fs.readdirSync(
+        path.join(tmpDir, ".trellis", ".runtime", "shell-tickets"),
+      );
+      const ticket = JSON.parse(
+        fs.readFileSync(
+          path.join(tmpDir, ".trellis", ".runtime", "shell-tickets", ticketName),
+          "utf-8",
+        ),
+      ) as { context_key: string };
+      expect(ticket.context_key).toBeTruthy();
+
+      // This window has its own exclusive identity; the neighbour's fresh
+      // ticket must not be adopted.
+      const startOutput = execSync(
+        `${pythonCmd} ${JSON.stringify(path.join(tmpDir, ".trellis", "scripts", "task.py"))} start ${JSON.stringify(".trellis/tasks/issue-106")}`,
+        {
+          cwd: tmpDir,
+          encoding: "utf-8",
+          env: { ...hookEnv(), CODEX_THREAD_ID: "caller-thread" },
+        },
+      );
+      expect(
+        startOutput,
+        "a ticket hijacked a window that knows its own identity",
+      ).toContain("Source: session:codex_caller-thread");
+      expect(startOutput).not.toContain(`Source: session:${ticket.context_key}`);
+
+      // The pointer landed on this window's key, so the neighbour's session
+      // file was never created — that is the corruption this guards against.
+      expect(
+        fs.existsSync(
+          path.join(
+            tmpDir,
+            ".trellis",
+            ".runtime",
+            "sessions",
+            "codex_caller-thread.json",
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        fs.existsSync(
+          path.join(
+            tmpDir,
+            ".trellis",
+            ".runtime",
+            "sessions",
+            `${ticket.context_key}.json`,
+          ),
+        ),
+      ).toBe(false);
+    });
+
     it("a ticket from another session never resolves for this one", () => {
       setupTaskRepo();
       const platform = declaringPlatforms[0];

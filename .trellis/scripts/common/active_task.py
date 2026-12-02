@@ -158,6 +158,16 @@ _CONTEXT_KEY_PLATFORM_ALIASES = {
     # sibling hooks report "droid". One runtime filename either way.
     "factory": "droid",
 }
+# Env names that more than one host may export, so finding one does NOT prove
+# which window is calling. `CLAUDE_SESSION_ID` is the case that matters: the
+# `zcode` entry claims it as a fallback, but CodeBuddy (and anything else
+# speaking Claude's compatibility dialect) sets it too. An untargeted scan that
+# trusts it attributes the caller to the wrong platform.
+#
+# A key from an entry NOT listed here names a variable only that platform sets,
+# so it is the caller's own identity and outranks a ticket — otherwise a stale
+# ticket from another window would hijack the write (see resolve_context_key).
+_SHARED_SESSION_ENV_NAMES = frozenset({"CLAUDE_SESSION_ID"})
 
 
 @dataclass(frozen=True)
@@ -368,6 +378,34 @@ def _lookup_env_context_key(platform_name: str | None) -> str | None:
     return None
 
 
+def _lookup_exclusive_env_context_key(platform_name: str | None) -> str | None:
+    """Resolve identity from variables only the calling window can have set.
+
+    The difference from `_lookup_env_context_key` is what a hit proves. A
+    shared compatibility alias (`CLAUDE_SESSION_ID`) says "some Claude-dialect
+    host is running here", not "this particular window is the caller" — during
+    an untargeted scan it would misattribute the caller to whichever entry
+    happens to claim the name first. Such hits are skipped here and left to
+    `_lookup_env_context_key`, which is allowed to guess.
+
+    A hit on a name no other platform sets (`CODEX_THREAD_ID`,
+    `DSH_SESSION_ID`, …) IS the caller's own identity, and must outrank a shell
+    ticket: tickets live for 30 seconds and are not consumed on read, so a
+    window that has just started a task can leave one behind, and a hookless
+    window doing the same thing a moment later would otherwise adopt that
+    stale key and write its pointer into the other window's session file.
+    """
+    env_platform_name = _env_platform_name(platform_name)
+    for name, keys in _iter_env_keys(_ENV_SESSION_KEYS, env_platform_name):
+        for key in keys:
+            if key in _SHARED_SESSION_ENV_NAMES:
+                continue
+            value = _string_value(os.environ.get(key))
+            if value:
+                return _context_key(name, "session", value)
+    return None
+
+
 def _find_repo_root_from_cwd() -> Path | None:
     current = Path.cwd().resolve()
     while True:
@@ -543,21 +581,35 @@ def resolve_context_key(
         if transcript_path:
             return _context_key(platform_name or "session", "transcript", transcript_path)
 
-    # Before the env scan on purpose. A ticket is written by a hook that runs
-    # in the host process, so it carries the host's own platform name, and it
-    # is narrowed to this repo and this exact `task.py` subcommand. The env
-    # scan below is untargeted when `platform_name` is None, so it can pick up
-    # a compatibility alias that some other platform's entry claims first —
-    # `CLAUDE_SESSION_ID` served by the zcode entry, for example — and return a
-    # key no hook of the actual host ever reads. Better evidence wins.
+    # Three layers, in decreasing order of evidence. Each is a strict
+    # improvement on the one below it, and only the bottom layer guesses.
+    #
+    # 1. The caller's own exclusive identity. A name only this platform sets
+    #    identifies the calling window beyond doubt, so it wins outright.
+    # 2. A shell ticket. Written by a hook inside the host process, so it
+    #    carries the host's real platform name, and narrowed to this repo and
+    #    this exact `task.py` subcommand. Stronger than the guess below, but
+    #    weaker than layer 1: tickets are not consumed on read, so a stale one
+    #    from a neighbouring window can still match.
+    # 3. The untargeted env scan. When `platform_name` is None this walks every
+    #    entry, and a shared compatibility alias — `CLAUDE_SESSION_ID` served by
+    #    the `zcode` entry, which CodeBuddy also sets — decides the key. That is
+    #    how a CodeBuddy session ended up writing `claude_<id>` while its own
+    #    hooks looked for `codebuddy_<id>`.
+    #
+    # Ordering ticket above layer 3 but below layer 1 is the whole point: a
+    # ticket repairs the misattribution without letting a neighbour's leftover
+    # ticket hijack a window that knows its own identity.
     if allow_environment_context:
+        exclusive_context_key = _lookup_exclusive_env_context_key(platform_name)
+        if exclusive_context_key:
+            return exclusive_context_key
+
         ticket_context_key = _lookup_shell_ticket_context_key()
         if ticket_context_key:
             return ticket_context_key
 
-        env_context_key = _lookup_env_context_key(platform_name)
-        if env_context_key:
-            return env_context_key
+        return _lookup_env_context_key(platform_name)
 
     return None
 
