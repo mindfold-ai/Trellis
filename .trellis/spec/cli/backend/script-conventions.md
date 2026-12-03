@@ -666,7 +666,9 @@ a `.current-task` fallback or a Python hook directory.
   removed on 2026-08-05 as names no vendor ever set (`CODEX_SESSION_ID`,
   `CURSOR_SESSION_ID`, `OPENCODE_RUN_ID`, `PI_SESSION_ID` … — the full list is
   `PURGED_ENV_NAMES` in `regression.test.ts`) and resolve nothing for the
-  platform they were removed from. Platform scoping matters here:
+  platform they were removed from. One was reverted: `CODEBUDDY_SESSION_ID` is
+  exported by a live CodeBuddy CN 5.0.0 shell (2026-12-02) though the vendor's
+  env-vars reference omits it. Platform scoping matters here:
   `CLAUDE_SESSION_ID` was deleted from the **claude** entry but survives as
   ZCode's second-choice fallback, so it still resolves in a zcode-detected
   session — and yields `claude_<id>`, because `_CONTEXT_KEY_PLATFORM_ALIASES`
@@ -991,6 +993,9 @@ claims a vendor sets a particular variable. On 2026-08-05 an audit of all 21
 platforms deleted **12 of the 21 declared names** — none had ever existed on any
 platform. They had been pattern-guessed from a `<PLATFORM>_SESSION_ID` shape no
 vendor agreed to, and the uniformity of the table was their only "evidence".
+One was later restored on a live observation: `CODEBUDDY_SESSION_ID`, in a
+CodeBuddy CN 5.0.0 shell (2026-12-02) — the audit was right about the docs and
+wrong about the build.
 
 The rule that came out of it currently lives as a code comment
 (`active_task.py:59-64`). It is written here so it survives the next person who
@@ -1021,6 +1026,7 @@ grades:
 | unchecked | Never researched | Say so explicitly |
 
 - **Do not add a name by analogy with a neighbour.** Table uniformity is not evidence.
+- **A purged name may come back only on a new live-environment observation.** Cite build, date and surface; a vendor doc that omits the name does not overrule an observed export.
 - **A platform with no verified name belongs in no table.** It resolves through `TRELLIS_CONTEXT_ID` or its hook/plugin bridge, and that is a working configuration — Grok, Kimi, OpenCode and Pi all live there.
 - **Do not delete an UNVERIFIED name to tidy up.** Absence of evidence is not evidence of absence, and removing a live name breaks that platform silently. Either run the probe or leave it.
 - `_ENV_TRANSCRIPT_KEYS` is the *unchecked* table. The 2026-08-05 audit covered the session table only, so do not infer its entries are real **or** fake from that work.
@@ -1032,10 +1038,11 @@ grades:
 | Name is set and platform matches | Context key `{platform}_{sanitized-value}` |
 | Name is set but platform does not match | Ignored — `_iter_env_keys` never yields the entry |
 | Name is unset or whitespace | Falls through to the next name, then the next table, then the shell ticket |
-| Name was never real (the removed twelve) | Resolves nothing; the platform degrades with "Session identity not available" |
+| Name was never real (eleven of the removed twelve stay purged) | Resolves nothing; the platform degrades with "Session identity not available" |
 
-`regression.test.ts` `PURGED_ENV_NAMES` locks the twelve deleted pairs: setting
-any of them must resolve **no** context key for its platform.
+`regression.test.ts` `PURGED_ENV_NAMES` locks the purged pairs: setting any of
+them must resolve **no** context key for its platform. `CODEBUDDY_SESSION_ID`
+left that list when restored; its positive case sits in the surviving-names test.
 
 ##### 5. Good / Base / Bad Cases
 

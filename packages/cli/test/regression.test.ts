@@ -4026,9 +4026,10 @@ print(json.dumps({
     // SESSION_ID strings in it are OpenSSL error constants).
     ["droid", "FACTORY_SESSION_ID"],
     ["droid", "DROID_SESSION_ID"],
-    // Absent from codebuddy.ai's env-vars and hooks references; its hooks get
-    // only CODEBUDDY_PROJECT_DIR / CODEBUDDY_PLUGIN_ROOT / CLAUDE_PROJECT_DIR.
-    ["codebuddy", "CODEBUDDY_SESSION_ID"],
+    // Absent from codebuddy.ai's env-vars and hooks references, but SET in a
+    // live CodeBuddy CN 5.0.0 shell (2026-12-02) — the reference documents only
+    // CODEBUDDY_PROJECT_DIR / CODEBUDDY_PLUGIN_ROOT / CLAUDE_PROJECT_DIR. The
+    // name is back in the session table, so it is no longer purged.
     // Absent from docs.trae.cn's hook reference; hooks get TRAE_PROJECT_DIR,
     // CLAUDE_PROJECT_DIR and TRAE_ENV_FILE.
     ["trae", "TRAE_SESSION_ID"],
@@ -4087,7 +4088,7 @@ print(json.dumps({
   });
 
   it("[env-name-purge] a platform absent from an env table yields no keys and does not raise", () => {
-    // Purging left five platforms with no session-table entry at all. This is
+    // Purging left four platforms with no session-table entry at all. This is
     // the code path that makes that safe: _iter_env_keys filters by name, so an
     // absent platform produces an empty tuple and the caller's loop never runs.
     setupTaskRepo();
@@ -4127,7 +4128,7 @@ print(json.dumps({
         resolved: null,
       },
       codebuddy: {
-        session: [],
+        session: ["codebuddy"],
         conversation: [],
         transcript: ["codebuddy"],
         resolved: null,
@@ -4204,6 +4205,33 @@ print(json.dumps({
           { DSH_SESSION_ID: "own", CODEX_THREAD_ID: "outer" },
           null,
         ],
+        // CodeBuddy CN 5.0.0 exports CODEBUDDY_SESSION_ID. The key must stay
+        // `codebuddy_`, which is what its own hooks compute; before this entry
+        // the Claude alias won and those hooks read nothing.
+        ["codebuddy", { CODEBUDDY_SESSION_ID: "probe" }, "codebuddy"],
+        // A CodeBuddy shell also carries the Claude alias with the same UUID, so
+        // the exclusive name has to win.
+        [
+          "codebuddy-alias-echo",
+          { CODEBUDDY_SESSION_ID: "own", CLAUDE_SESSION_ID: "own" },
+          null,
+        ],
+        // Codex running in a CodeBuddy terminal: the Codex hook reads
+        // `codex_inner`, so the scan must agree. This is why the entry sits
+        // below codex.
+        [
+          "codex-inside-codebuddy",
+          { CODEBUDDY_SESSION_ID: "outer", CODEX_THREAD_ID: "inner" },
+          null,
+        ],
+        // Cursor keeps its identity in the conversation table, reached after
+        // every session row, so no position fixes this nesting. Pinned so nobody
+        // moves the entry up and breaks the case above.
+        [
+          "cursor-inside-codebuddy",
+          { CODEBUDDY_SESSION_ID: "outer", CURSOR_CONVERSATION_ID: "inner" },
+          null,
+        ],
       ],
     );
 
@@ -4227,6 +4255,12 @@ print(json.dumps({
       "zcode-prefers-real": "claude_real",
       dsh: "dsh_probe",
       "dsh-inherits-codex": "dsh_own",
+      // No platform alias applies to codebuddy, so the key keeps the prefix its
+      // hooks look for.
+      codebuddy: "codebuddy_probe",
+      "codebuddy-alias-echo": "codebuddy_own",
+      "codex-inside-codebuddy": "codex_inner",
+      "cursor-inside-codebuddy": "codebuddy_outer",
     });
   });
 

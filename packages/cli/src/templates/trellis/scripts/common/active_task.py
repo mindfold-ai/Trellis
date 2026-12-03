@@ -83,6 +83,23 @@ _ENV_SESSION_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # into shell children, absent from the parent env; openai/codex#19937).
     # CODEX_SESSION_ID was removed — absent from a live `codex exec` env.
     ("codex", ("CODEX_THREAD_ID",)),
+    # REAL but undocumented (verified 2026-12-02 in a live CodeBuddy CN 5.0.0
+    # bash child): CODEBUDDY_SESSION_ID is exported beside the CLAUDE_SESSION_ID
+    # compatibility alias. The 2026-08-05 audit missed it because the vendor's
+    # env-vars reference never lists it and 4.x exported only the alias, so this
+    # entry is additive — where the name is absent nothing changes.
+    #
+    # Below claude and codex because a CodeBuddy window inherits its launch
+    # shell's identity: with Codex running in a CodeBuddy terminal the Codex
+    # hook reads `codex_<inner>`, so the untargeted scan has to agree instead of
+    # writing a `codebuddy_<outer>` pointer that window never reads.
+    #
+    # Cursor can't be satisfied the same way — its id lives in the conversation
+    # table, which this scan reaches after every session row — so a Cursor CLI
+    # in a CodeBuddy terminal resolves `codebuddy_<outer>` while its hook reads
+    # `cursor_<inner>`. That mismatch predates this entry (it was `claude_`),
+    # and the window still resolves through its ticket or fallback.
+    ("codebuddy", ("CODEBUDDY_SESSION_ID",)),
     # REAL but HOOK-SCOPE ONLY (verified 2026-08-05): set by Gemini's
     # hookRunner.ts. Its shell tool builds the child env in
     # shellExecutionService.ts and adds only GEMINI_CLI/TERM/PAGER/GIT_PAGER, so
