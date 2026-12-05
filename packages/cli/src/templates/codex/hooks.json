@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{{PYTHON_CMD}} -X utf8 .codex/hooks/inject-workflow-state.py",
+            "command": "{{PYTHON_CMD}} -X utf8 -c \"import pathlib, subprocess, sys; cwd = pathlib.Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / sys.argv[1]).is_file()), cwd); sys.exit(subprocess.call([sys.executable, '-X', 'utf8', str(root / sys.argv[1])]))\" \".codex/hooks/inject-workflow-state.py\"",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{{PYTHON_CMD}} -X utf8 .codex/hooks/inject-subagent-context.py",
+            "command": "{{PYTHON_CMD}} -X utf8 -c \"import pathlib, subprocess, sys; cwd = pathlib.Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / sys.argv[1]).is_file()), cwd); sys.exit(subprocess.call([sys.executable, '-X', 'utf8', str(root / sys.argv[1])]))\" \".codex/hooks/inject-subagent-context.py\"",
             "timeout": 15
           }
         ]

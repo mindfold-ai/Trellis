@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
+import os from "node:os";
+import { execFileSync, execSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -61,6 +63,101 @@ describe("codex getAllAgents", () => {
 });
 
 describe("codex native sub-agent hooks", () => {
+  it("keeps repository and generated hook launchers aligned", () => {
+    const ownHooks = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, ".codex", "hooks.json"), "utf8"),
+    ).hooks;
+    const templateHooks = JSON.parse(getHooksConfig()).hooks;
+    for (const event of ["UserPromptSubmit", "SubagentStart"]) {
+      expect(ownHooks[event][0].hooks[0].command).toBe(
+        templateHooks[event][0].hooks[0].command.replace(
+          "{{PYTHON_CMD}}",
+          "python3",
+        ),
+      );
+    }
+  });
+
+  it.each([true, false])(
+    "runs the nearest installed hooks with git=%s",
+    (withGit) => {
+      const root = fs.mkdtempSync(
+        path.join(os.tmpdir(), "trellis nested install "),
+      );
+      try {
+        if (withGit) execFileSync("git", ["init", "--quiet"], { cwd: root });
+        const project = path.join(root, "packages", "app");
+        const nested = path.join(project, "src", "nested");
+        const scripts = path.join(project, ".codex", "hooks");
+        const outerScripts = path.join(root, ".codex", "hooks");
+        fs.mkdirSync(scripts, { recursive: true });
+        fs.mkdirSync(outerScripts, { recursive: true });
+        fs.mkdirSync(nested, { recursive: true });
+        const hooks = JSON.parse(getHooksConfig()).hooks;
+        for (const [event, script] of [
+          ["UserPromptSubmit", "inject-workflow-state.py"],
+          ["SubagentStart", "inject-subagent-context.py"],
+        ] as const) {
+          fs.writeFileSync(
+            path.join(scripts, script),
+            'import sys\nprint("' + event + ':" + sys.stdin.read())\n',
+          );
+          fs.writeFileSync(
+            path.join(outerScripts, script),
+            'print("wrong installation")\n',
+          );
+          const command = hooks[event][0].hooks[0].command.replace(
+            "{{PYTHON_CMD}}",
+            process.platform === "win32" ? "python" : "python3",
+          );
+          for (const cwd of [project, nested]) {
+            const output = execSync(command, {
+              cwd,
+              input: "fixture",
+              encoding: "utf8",
+            });
+            expect(output.trim()).toBe(event + ":fixture");
+          }
+        }
+      } finally {
+        fs.rmSync(root, { force: true, recursive: true });
+      }
+    },
+  );
+
+  it("runs the installed hooks from a nested working directory", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "trellis codex hooks "));
+    try {
+      execFileSync("git", ["init", "--quiet"], { cwd: root });
+      const scripts = path.join(root, ".codex", "hooks");
+      const nested = path.join(root, "src", "nested");
+      fs.mkdirSync(scripts, { recursive: true });
+      fs.mkdirSync(nested, { recursive: true });
+      const hooks = JSON.parse(getHooksConfig()).hooks;
+      for (const [event, script] of [
+        ["UserPromptSubmit", "inject-workflow-state.py"],
+        ["SubagentStart", "inject-subagent-context.py"],
+      ] as const) {
+        fs.writeFileSync(
+          path.join(scripts, script),
+          'import sys\nprint("' + event + ':" + sys.stdin.read())\n',
+        );
+        const command = hooks[event][0].hooks[0].command.replace(
+          "{{PYTHON_CMD}}",
+          process.platform === "win32" ? "python" : "python3",
+        );
+        const output = execSync(command, {
+          cwd: nested,
+          input: "fixture",
+          encoding: "utf8",
+        });
+        expect(output.trim()).toBe(event + ":fixture");
+      }
+    } finally {
+      fs.rmSync(root, { force: true, recursive: true });
+    }
+  });
+
   it("preserves main-session workflow injection and scopes SubagentStart to Trellis roles", () => {
     const config = JSON.parse(getHooksConfig()) as {
       hooks: Record<
