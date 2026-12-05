@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{{PYTHON_CMD}} -X utf8 -c \"import os, pathlib, shutil, subprocess, sys; git = shutil.which('git'); probe = subprocess.run([git, 'rev-parse', '--show-toplevel'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) if git else None; root = pathlib.Path(os.fsdecode(probe.stdout.rstrip(b'\\r\\n'))) if probe and probe.returncode == 0 else pathlib.Path.cwd(); sys.exit(subprocess.call([sys.executable, '-X', 'utf8', str(root / sys.argv[1])]))\" \".codex/hooks/inject-workflow-state.py\"",
+            "command": "{{PYTHON_CMD}} -X utf8 -c \"import pathlib, subprocess, sys; cwd = pathlib.Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / sys.argv[1]).is_file()), cwd); sys.exit(subprocess.call([sys.executable, '-X', 'utf8', str(root / sys.argv[1])]))\" \".codex/hooks/inject-workflow-state.py\"",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "{{PYTHON_CMD}} -X utf8 -c \"import os, pathlib, shutil, subprocess, sys; git = shutil.which('git'); probe = subprocess.run([git, 'rev-parse', '--show-toplevel'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) if git else None; root = pathlib.Path(os.fsdecode(probe.stdout.rstrip(b'\\r\\n'))) if probe and probe.returncode == 0 else pathlib.Path.cwd(); sys.exit(subprocess.call([sys.executable, '-X', 'utf8', str(root / sys.argv[1])]))\" \".codex/hooks/inject-subagent-context.py\"",
+            "command": "{{PYTHON_CMD}} -X utf8 -c \"import pathlib, subprocess, sys; cwd = pathlib.Path.cwd(); root = next((p for p in (cwd, *cwd.parents) if (p / sys.argv[1]).is_file()), cwd); sys.exit(subprocess.call([sys.executable, '-X', 'utf8', str(root / sys.argv[1])]))\" \".codex/hooks/inject-subagent-context.py\"",
             "timeout": 15
           }
         ]
