@@ -47,10 +47,11 @@ vi.mock("giget", async () => {
 // === Imports ===
 
 import { init } from "../../src/commands/init.js";
+import { update } from "../../src/commands/update.js";
 import { VERSION } from "../../src/constants/version.js";
 import { DIR_NAMES, FILE_NAMES, PATHS } from "../../src/constants/paths.js";
 import { collectPlatformTemplates } from "../../src/configurators/index.js";
-import { computeHash } from "../../src/utils/template-hash.js";
+import { computeHash, loadHashes } from "../../src/utils/template-hash.js";
 import {
   COPILOT_INSTRUCTIONS_PATH,
   getCopilotInstructions,
@@ -1559,6 +1560,35 @@ describe("init() integration", () => {
       fs.readFileSync(path.join(tmpDir, ".claude", "settings.json"), "utf-8"),
     ) as Record<string, unknown>;
     expect(settings).toHaveProperty("statusLine");
+  });
+
+  it("keeps customized workflow files in update's conflict list after adding a platform (#620)", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    await init({ yes: true, cursor: true, user: "alice" });
+
+    const configPath = ".trellis/config.yaml";
+    const config = path.join(tmpDir, configPath);
+    fs.writeFileSync(
+      config,
+      fs.readFileSync(config, "utf-8").replace(
+        /^session_commit_message:.*$/m,
+        'session_commit_message: "custom journal commit"',
+      ),
+    );
+
+    const log = vi.mocked(console.log);
+    log.mockClear();
+    await update({ dryRun: true });
+    expect(log.mock.calls.flat().join("\n")).toContain(`? ${configPath}`);
+
+    await init({ yes: true, claude: true });
+    expect(
+      loadHashes(tmpDir)[".claude/skills/trellis-meta/SKILL.md"],
+    ).toBeDefined();
+
+    log.mockClear();
+    await update({ dryRun: true });
+    expect(log.mock.calls.flat().join("\n")).toContain(`? ${configPath}`);
   });
 
   it("#28a issue #500: reinit configures Claude when native .claude settings already exist", async () => {
