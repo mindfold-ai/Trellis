@@ -157,6 +157,15 @@ describe("user-managed workflow ownership across reinit and update", () => {
     const entries = fs.readdirSync(tasks);
     expect(entries).toEqual([]);
     const hashesBefore = loadHashes(cwd);
+    const editedScript = ".trellis/scripts/get_context.py";
+    const editedScriptPath = path.join(cwd, editedScript);
+    expect(hashesBefore[editedScript]).toBeDefined();
+    fs.appendFileSync(editedScriptPath, "\n# Business customization\n");
+    const editedScriptBytes = fs.readFileSync(editedScriptPath, "utf8");
+    const unownedPath = ".trellis/guru-team/extension.json";
+    const unownedFile = path.join(cwd, unownedPath);
+    fs.mkdirSync(path.dirname(unownedFile), { recursive: true });
+    fs.writeFileSync(unownedFile, "{}\n");
     const userWorkflow = path.join(cwd, ".agent/workflows/business.md");
     fs.mkdirSync(path.dirname(userWorkflow), { recursive: true });
     fs.writeFileSync(userWorkflow, "# Business workflow\n");
@@ -165,8 +174,17 @@ describe("user-managed workflow ownership across reinit and update", () => {
 
     expect(fs.readdirSync(tasks)).toEqual(entries);
     expect(fs.readFileSync(userWorkflow, "utf8")).toBe("# Business workflow\n");
-    expect(loadHashes(cwd)).toMatchObject(hashesBefore);
-    expect(loadHashes(cwd)[".agent/workflows/start.md"]).toBeDefined();
+    const hashesAfter = loadHashes(cwd);
+    expect(hashesAfter).toMatchObject(hashesBefore);
+    const newPaths = Object.keys(hashesAfter).filter(
+      (file) => !(file in hashesBefore),
+    );
+    expect(newPaths.every((file) => file.startsWith(".agent/"))).toBe(true);
+    expect(hashesAfter[unownedPath]).toBeUndefined();
+    expect(fs.readFileSync(unownedFile, "utf8")).toBe("{}\n");
+    expect(hashesAfter[".agent/workflows/business.md"]).toBeUndefined();
+    expect(hashesAfter[".agent/workflows/start.md"]).toBeDefined();
+    expect(fs.readFileSync(editedScriptPath, "utf8")).toBe(editedScriptBytes);
     assertCustomPreserved(CUSTOM_DELIVERY);
   });
 
