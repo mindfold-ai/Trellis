@@ -114,6 +114,8 @@ _ENV_CONVERSATION_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # cursor-agent shell. Cursor's other path is the shell ticket below
     # (_lookup_shell_ticket_context_key), which is not Cursor-specific.
     ("cursor", ("CURSOR_CONVERSATION_ID", "CURSOR_CONVERSATIONID")),
+    # Observed in Antigravity App 2.39.0 agent shell commands on 2026-12-12.
+    ("antigravity", ("ANTIGRAVITY_CONVERSATION_ID",)),
 )
 _ENV_TRANSCRIPT_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # REAL but HOOK-SCOPE ONLY (verified 2026-08-05): documented for Cursor hook

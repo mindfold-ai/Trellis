@@ -81,6 +81,25 @@ afterEach(() => {
 });
 
 describe("cross-worktree installed hook entrypoints", () => {
+  it("binds and resumes a task from an Antigravity agent shell", () => {
+    delete env.CODEX_THREAD_ID;
+    env.ANTIGRAVITY_CONVERSATION_ID = "antigravity-fixture";
+    const started = run("python3", ["-B", ".trellis/scripts/task.py", "start", ".trellis/tasks/cross"], linked);
+    expect(started.status, started.stderr).toBe(0);
+
+    const current = run("python3", ["-B", ".trellis/scripts/task.py", "current", "--json"]);
+    expect(current.status, current.stderr + current.stdout).toBe(0);
+    expect(JSON.parse(current.stdout)).toMatchObject({
+      current_task: { id: "cross" },
+      task_workspace_root: linked,
+    });
+
+    env.ANTIGRAVITY_CONVERSATION_ID = "another-conversation";
+    const unrelated = run("python3", ["-B", ".trellis/scripts/task.py", "current", "--json"]);
+    expect(unrelated.status, unrelated.stderr).toBe(1);
+    expect(JSON.parse(unrelated.stdout).current_task).toBeNull();
+  });
+
   it("resolves a retained old checkout through the current task branch binding", () => {
     const source = path.join(linked, ".trellis/tasks/cross/task.json");
     write(primary, ".trellis/tasks/cross/task.json", fs.readFileSync(source, "utf8"));
