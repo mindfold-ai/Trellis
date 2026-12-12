@@ -149,6 +149,37 @@ describe("user-managed workflow ownership across reinit and update", () => {
     }
   }
 
+  it("adds explicitly selected platforms when the task directory is empty", async () => {
+    await installCustom(CUSTOM_DELIVERY);
+    await init({ yes: true, codex: true });
+    removeBootstrapFixture();
+    const tasks = path.join(cwd, ".trellis/tasks");
+    const entries = fs.readdirSync(tasks);
+    expect(entries).toEqual([]);
+    const hashesBefore = loadHashes(cwd);
+    const userWorkflow = path.join(cwd, ".agent/workflows/business.md");
+    fs.mkdirSync(path.dirname(userWorkflow), { recursive: true });
+    fs.writeFileSync(userWorkflow, "# Business workflow\n");
+
+    await init({ yes: true, antigravity: true, addPlatforms: true });
+
+    expect(fs.readdirSync(tasks)).toEqual(entries);
+    expect(fs.readFileSync(userWorkflow, "utf8")).toBe("# Business workflow\n");
+    expect(loadHashes(cwd)).toMatchObject(hashesBefore);
+    expect(loadHashes(cwd)[".agent/workflows/start.md"]).toBeDefined();
+    assertCustomPreserved(CUSTOM_DELIVERY);
+  });
+
+  it("requires an existing project and an explicit selection for platform-only init", async () => {
+    await expect(
+      init({ yes: true, antigravity: true, addPlatforms: true }),
+    ).rejects.toThrow("requires an initialized Trellis project");
+    await installCustom(CUSTOM_DELIVERY);
+    await expect(init({ yes: true, addPlatforms: true })).rejects.toThrow(
+      "requires at least one platform flag",
+    );
+  });
+
   function readBootstrapTask() {
     return parseTaskRecordV2(
       JSON.parse(
