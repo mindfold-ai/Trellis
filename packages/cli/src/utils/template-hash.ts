@@ -338,10 +338,9 @@ export interface InitializeHashesOptions {
    */
   trackedPaths?: ReadonlySet<string>;
   /**
-   * When true, merge `trackedPaths`-derived hashes into the EXISTING manifest
-   * instead of replacing it. Used by `handleReinit` "add platform" flow so
-   * previously-tracked platforms aren't wiped from the manifest when only
-   * a new platform's writes are recorded. Defaults to false (replace).
+   * When true, update only recorded paths in the existing manifest. Adding
+   * a platform must retain the recorded baselines for all other files.
+   * Defaults to false (replace).
    */
   merge?: boolean;
 }
@@ -355,10 +354,9 @@ export interface InitializeHashesOptions {
  * where a blind directory walk of `.codex/` / `.claude/` swept up
  * user-owned runtime data (chat history, session JSONLs).
  *
- * `.trellis/` is still walked recursively (with `EXCLUDE_FROM_HASH`) because
- * uninstall removes `.trellis/` wholesale via `rm -rf` regardless of manifest
- * content — accuracy there doesn't affect data-loss, only `trellis update`
- * 3-way-merge fidelity (preserved by the existing walk).
+ * A full init also collects the `.trellis/` template tree. Platform
+ * enrollment skips that walk so it preserves existing update baselines and
+ * leaves project files outside the recorded writes untracked.
  *
  * @returns Number of files hashed in the final manifest.
  */
@@ -372,8 +370,12 @@ export function initializeHashes(
   // Platform + root files: hash only paths actually written this run.
   if (trackedPaths) {
     for (const relativePath of trackedPaths) {
-      // `.trellis/` paths are handled by the walk below — don't double-track.
-      if (relativePath.startsWith(".trellis/") || relativePath === ".trellis") {
+      // Full init collects .trellis separately. Enrollment tracks only
+      // recorded writes, and still respects the .trellis exclusions.
+      if (
+        (relativePath.startsWith(".trellis/") || relativePath === ".trellis") &&
+        (!merge || shouldExcludeFromHash(relativePath))
+      ) {
         continue;
       }
       const fullPath = path.join(cwd, ...relativePath.split("/"));
@@ -388,19 +390,17 @@ export function initializeHashes(
     }
   }
 
-  // .trellis/ workflow tree: still walked recursively. Accuracy here is for
-  // `trellis update`'s 3-way merge of workflow.md / config.yaml / scripts;
-  // uninstall removes .trellis/ wholesale so it does not matter for the
-  // data-loss bug this contract addresses.
-  const files = collectFiles(cwd, ".trellis");
-  for (const relativePath of files) {
-    const fullPath = path.join(cwd, relativePath);
-    assertProjectPath(fullPath, cwd);
-    try {
-      const content = fs.readFileSync(fullPath, "utf-8");
-      hashes[relativePath] = computeHash(content);
-    } catch {
-      // Skip files that can't be read (binary, etc.)
+  if (!merge) {
+    const files = collectFiles(cwd, ".trellis");
+    for (const relativePath of files) {
+      const fullPath = path.join(cwd, relativePath);
+      assertProjectPath(fullPath, cwd);
+      try {
+        const content = fs.readFileSync(fullPath, "utf-8");
+        hashes[relativePath] = computeHash(content);
+      } catch {
+        // Skip files that can't be read (binary, etc.)
+      }
     }
   }
 
@@ -408,7 +408,7 @@ export function initializeHashes(
   // haven't been updated yet), keep tracking root-level files that exist on
   // disk. This preserves the legacy behavior for tests / scripts that don't
   // go through the new recording flow.
-  if (!trackedPaths) {
+  if (!merge && !trackedPaths) {
     for (const relativePath of [FILE_NAMES.AGENTS]) {
       if (shouldExcludeFromHash(relativePath)) continue;
       const fullPath = path.join(cwd, relativePath);
