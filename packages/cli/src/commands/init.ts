@@ -699,6 +699,7 @@ interface InitOptions {
   yes?: boolean;
   force?: boolean;
   skipExisting?: boolean;
+  addPlatforms?: boolean;
   template?: string;
   overwrite?: boolean;
   append?: boolean;
@@ -809,6 +810,41 @@ export async function init(options: InitOptions): Promise<void> {
       ? workflowIdInput
       : DELIVERY_WORKFLOW_ID;
   let workflowIsManaged = isBundledWorkflow(workflowId);
+  if (options.addPlatforms) {
+    if (
+      isFirstInit ||
+      !fs.statSync(existingWorkflow, { throwIfNoEntry: false })?.isFile()
+    ) {
+      throw new Error(
+        "--add-platforms requires an initialized Trellis project",
+      );
+    }
+    if (!getInitToolChoices().some(({ key }) => options[key as CliFlag])) {
+      throw new Error("--add-platforms requires at least one platform flag");
+    }
+    if (
+      options.force ||
+      options.workflow ||
+      options.workflowSource ||
+      options.template ||
+      options.registry ||
+      options.append ||
+      options.overwrite ||
+      options.monorepo !== undefined
+    ) {
+      throw new Error(
+        "--add-platforms cannot be combined with workflow, spec, monorepo, or force options",
+      );
+    }
+    setWriteMode("skip");
+    await handleReinit(
+      cwd,
+      options,
+      Boolean(loadHashes(cwd)[PATHS.WORKFLOW_GUIDE_FILE]),
+    );
+    return;
+  }
+
   let workflowMdOverride: string | undefined = deliveryWorkflowMdTemplate;
   let preserveExistingWorkflow = false;
   let retainedWorkflowHash: string | undefined;

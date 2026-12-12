@@ -107,6 +107,10 @@ program
   .option("-y, --yes", "Skip prompts and use defaults")
   .option("-f, --force", "Overwrite existing files without asking")
   .option("-s, --skip-existing", "Skip existing files without asking")
+  .option(
+    "--add-platforms",
+    "Add explicitly selected platforms to an initialized project",
+  )
   .option("--monorepo", "Force monorepo mode")
   .option("--no-monorepo", "Skip monorepo detection")
   .option(
