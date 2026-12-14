@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "Multi-platform hook contracts for Codex, Claude Code, Antigravity, and Cursor"}
+{"file": ".trellis/spec/cli/backend/script-conventions.md", "reason": "Python 3.9+ standards, shared-hooks conventions, and zero-diff script tree parity"}
+{"file": ".trellis/spec/cli/backend/uninstall-scrubbers.md", "reason": "Structured config file scrubbing and user-hook preservation invariants"}
+{"file": ".trellis/spec/cli/backend/commands-update.md", "reason": "Update template hashing, conflict protection, and idempotency"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Strict TypeScript, ESLint, and CLI design quality gates"}
