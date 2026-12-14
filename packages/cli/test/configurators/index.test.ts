@@ -68,8 +68,8 @@ describe("isManagedPath", () => {
     expect(isManagedPath(".cursor/rules/bar.md")).toBe(true);
     expect(isManagedPath(".opencode/config.json")).toBe(true);
     expect(isManagedPath(".agents/skills/start/SKILL.md")).toBe(true);
+    expect(isManagedPath(".agents/hooks.json")).toBe(true);
     expect(isManagedPath(".codex/agents/check.toml")).toBe(true);
-    expect(isManagedPath(".agent/workflows/start.md")).toBe(true);
     expect(isManagedPath(".kiro/skills/start/SKILL.md")).toBe(true);
     expect(isManagedPath(".devin/workflows/trellis-start.md")).toBe(true);
     expect(isManagedPath(".github/prompts/start.prompt.md")).toBe(true);
@@ -85,9 +85,9 @@ describe("isManagedPath", () => {
     expect(isManagedPath(".claude")).toBe(true);
     expect(isManagedPath(".cursor")).toBe(true);
     expect(isManagedPath(".opencode")).toBe(true);
+    expect(isManagedPath(".agents")).toBe(true);
     expect(isManagedPath(".agents/skills")).toBe(true);
     expect(isManagedPath(".codex")).toBe(true);
-    expect(isManagedPath(".agent/workflows")).toBe(true);
     expect(isManagedPath(".kiro/skills")).toBe(true);
     expect(isManagedPath(".devin/workflows")).toBe(true);
     expect(isManagedPath(".github/prompts")).toBe(true);
@@ -108,9 +108,8 @@ describe("isManagedPath", () => {
     expect(isManagedPath(".trellis-old")).toBe(false);
     expect(isManagedPath(".cursorignore")).toBe(false);
     expect(isManagedPath(".opencode-v2")).toBe(false);
-    expect(isManagedPath(".agents/skills-backup")).toBe(false);
+    expect(isManagedPath(".agents-backup")).toBe(false);
     expect(isManagedPath(".codex-backup")).toBe(false);
-    expect(isManagedPath(".agent/workflows-backup")).toBe(false);
     expect(isManagedPath(".kiro/skills-backup")).toBe(false);
     expect(isManagedPath(".devin/workflows-backup")).toBe(false);
     expect(isManagedPath(".github/prompts-backup")).toBe(false);
@@ -143,8 +142,8 @@ describe("isManagedPath", () => {
     expect(isManagedPath(".claude\\commands\\foo.md")).toBe(true);
     expect(isManagedPath(".trellis\\spec\\backend")).toBe(true);
     expect(isManagedPath(".agents\\skills\\start\\SKILL.md")).toBe(true);
+    expect(isManagedPath(".agents\\hooks\\session-start.py")).toBe(true);
     expect(isManagedPath(".codex\\agents\\check.toml")).toBe(true);
-    expect(isManagedPath(".agent\\workflows\\start.md")).toBe(true);
     expect(isManagedPath(".kiro\\skills\\start\\SKILL.md")).toBe(true);
     expect(isManagedPath(".devin\\workflows\\trellis-start.md")).toBe(true);
     expect(isManagedPath(".github\\prompts\\start.prompt.md")).toBe(true);
@@ -320,7 +319,7 @@ describe("collectPlatformTemplates", () => {
     // Trellis writes there (shared with Codex) so a single skill set serves
     // both platforms — eliminates duplicate-skill warnings (issue #224).
     gemini: ".agents/skills",
-    antigravity: ".agent/skills",
+    antigravity: ".agents/skills",
     devin: ".devin/skills",
     qoder: ".qoder/skills",
     codebuddy: ".codebuddy/skills",

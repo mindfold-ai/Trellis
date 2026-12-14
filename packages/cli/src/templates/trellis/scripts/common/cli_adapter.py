@@ -122,7 +122,7 @@ class CLIAdapter:
         elif self.platform == "gemini":
             return ".gemini"
         elif self.platform == "antigravity":
-            return ".agent"
+            return ".agents"
         elif self.platform == "devin":
             return ".devin"
         elif self.platform == "qoder":
@@ -233,7 +233,18 @@ class CLIAdapter:
                 return workflow_dir / f"trellis-{filename}"
             return workflow_dir / Path(*parts)
 
-        if self.platform in ("antigravity", "kilo"):
+        if self.platform == "antigravity":
+            skills_dir = self.get_config_dir(project_root) / "skills"
+            if not parts:
+                return skills_dir
+            if len(parts) >= 2 and parts[0] == "trellis":
+                filename = parts[-1]
+                if filename.endswith(".md"):
+                    filename = filename[:-3]
+                return skills_dir / f"trellis-{filename}" / "SKILL.md"
+            return skills_dir / Path(*parts)
+
+        if self.platform == "kilo":
             workflow_dir = self.get_config_dir(project_root) / "workflows"
             if not parts:
                 return workflow_dir
@@ -296,7 +307,7 @@ class CLIAdapter:
         elif self.platform == "gemini":
             return f".gemini/commands/trellis/{name}.toml"
         elif self.platform == "antigravity":
-            return f".agent/workflows/{name}.md"
+            return f".agents/skills/trellis-{name}/SKILL.md"
         elif self.platform == "devin":
             return f".devin/workflows/trellis-{name}.md"
         elif self.platform == "kilo":
@@ -861,11 +872,12 @@ def detect_platform(project_root: Path) -> Platform:
     ):
         return "kiro"
 
-    # Check for Antigravity workflow directory only when no other platform config exists
+    # Check for Antigravity hooks.json or legacy workflow directory only when no other platform config exists
     if (
-        project_root / ".agent" / "workflows"
-    ).is_dir() and not _has_other_platform_dir(
-        project_root, {".agent", ".gemini"}
+        (project_root / ".agents" / "hooks.json").is_file()
+        or (project_root / ".agent" / "workflows").is_dir()
+    ) and not _has_other_platform_dir(
+        project_root, {".agents", ".agent", ".gemini"}
     ):
         return "antigravity"
 

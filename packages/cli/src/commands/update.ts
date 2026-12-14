@@ -50,6 +50,7 @@ import {
   replacePythonCommandLiterals,
 } from "../configurators/shared.js";
 import { preserveCodexAgentModelKeys } from "../configurators/codex.js";
+import { preserveAntigravityUserHooks } from "../configurators/antigravity.js";
 import { printZcodeSetupHint } from "../configurators/zcode.js";
 import { writeFileAtomic } from "../utils/atomic-write.js";
 import { assertProjectPath } from "../utils/path-boundary.js";
@@ -570,6 +571,9 @@ async function renderProspectiveTemplateFiles(
   if (platforms.has("codex")) {
     preserveCodexAgentModelKeys(cwd, files);
   }
+  if (platforms.has("antigravity")) {
+    preserveAntigravityUserHooks(cwd, files);
+  }
 
   preserveExistingClaudeStatusLine(cwd, files);
 
@@ -741,7 +745,10 @@ function collectUnchangedFileHashRepairs(
 /**
  * Print change summary
  */
-function printChangeSummary(changes: ChangeAnalysis): void {
+function printChangeSummary(
+  changes: ChangeAnalysis,
+  legacyCleanupPaths: readonly string[] = [],
+): void {
   console.log("\nScanning for changes...\n");
 
   if (changes.newFiles.length > 0) {
@@ -756,6 +763,14 @@ function printChangeSummary(changes: ChangeAnalysis): void {
     console.log(chalk.cyan("  Template updated (will auto-update):"));
     for (const file of changes.autoUpdateFiles) {
       console.log(chalk.cyan(`    ↑ ${file.relativePath}`));
+    }
+    console.log("");
+  }
+
+  if (legacyCleanupPaths.length > 0) {
+    console.log(chalk.yellow("  Legacy managed files (will remove):"));
+    for (const relativePath of legacyCleanupPaths) {
+      console.log(chalk.yellow(`    - ${relativePath}`));
     }
     console.log("");
   }
@@ -1066,6 +1081,33 @@ function collectAllFiles(
   return files;
 }
 
+function cleanupLegacyAntigravityEmptyDir(cwd: string, dirPosix: string): void {
+  let current = dirPosix.replace(/\\/g, "/");
+  while (
+    current === ".agent" ||
+    current === ".agent/workflows" ||
+    current === ".agent/skills" ||
+    current.startsWith(".agent/workflows/") ||
+    current.startsWith(".agent/skills/")
+  ) {
+    const absPath = path.join(cwd, ...current.split("/"));
+    assertProjectPath(absPath, cwd);
+    const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
+    if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) {
+      break;
+    }
+    if (fs.readdirSync(absPath).length !== 0) {
+      break;
+    }
+    fs.rmdirSync(absPath);
+    const parent = path.posix.dirname(current);
+    if (parent === "." || parent === current) {
+      break;
+    }
+    current = parent;
+  }
+}
+
 export async function update(options: UpdateOptions): Promise<void> {
   const cwd = process.cwd();
   if (!fs.existsSync(path.join(cwd, DIR_NAMES.WORKFLOW))) {
@@ -1083,6 +1125,16 @@ export async function update(options: UpdateOptions): Promise<void> {
   const configuredPlatforms = [...getConfiguredPlatforms(cwd)];
   const templates = await collectTemplateFiles(cwd);
   const hashes = loadHashes(cwd);
+  const legacyAntigravityPaths = configuredPlatforms.includes("antigravity")
+    ? Object.keys(hashes)
+        .filter(
+          (key) =>
+            (key.startsWith(".agent/workflows/") ||
+              key.startsWith(".agent/skills/")) &&
+            !templates.has(key),
+        )
+        .sort()
+    : [];
   const workflowPath = ".trellis/workflow.md";
   const workflowFile = path.join(cwd, workflowPath);
   assertProjectPath(workflowFile, cwd);
@@ -1095,6 +1147,7 @@ export async function update(options: UpdateOptions): Promise<void> {
 
   assertBackupSupportsPaths(cwd, [
     ...templates.keys(),
+    ...legacyAntigravityPaths,
     ".trellis/.version",
     ".trellis/.template-hashes.json",
   ]);
@@ -1124,7 +1177,7 @@ export async function update(options: UpdateOptions): Promise<void> {
     if (action === "create-new") assertProjectPath(file.path + ".new", cwd);
   }
 
-  printChangeSummary(changes);
+  printChangeSummary(changes, legacyAntigravityPaths);
   if (options.dryRun) {
     console.log(chalk.gray("[Dry run] No changes made."));
     return;
@@ -1134,7 +1187,8 @@ export async function update(options: UpdateOptions): Promise<void> {
     changes.newFiles.length === 0 &&
     changes.autoUpdateFiles.length === 0 &&
     changes.changedFiles.length === 0 &&
-    hashRepairs.size === 0
+    hashRepairs.size === 0 &&
+    legacyAntigravityPaths.length === 0
   ) {
     console.log(chalk.green("Already up to date."));
     return;
@@ -1157,6 +1211,7 @@ export async function update(options: UpdateOptions): Promise<void> {
 
   const backupDir = createFullBackup(cwd, [
     ...templates.keys(),
+    ...legacyAntigravityPaths,
     ".trellis/.version",
     ".trellis/.template-hashes.json",
   ]);
@@ -1200,6 +1255,23 @@ export async function update(options: UpdateOptions): Promise<void> {
     const completedHashes: TemplateHashes = { ...hashes };
     for (const [name, content] of filesToHash)
       completedHashes[name] = computeHash(content);
+    const legacyCleanupDirs = new Set<string>();
+    for (const legacyPath of legacyAntigravityPaths) {
+      const fullPath = path.join(cwd, legacyPath);
+      assertProjectPath(fullPath, cwd);
+      const stat = fs.lstatSync(fullPath, { throwIfNoEntry: false });
+      if (stat && (stat.isFile() || stat.isSymbolicLink())) {
+        fs.unlinkSync(fullPath);
+        legacyCleanupDirs.add(path.posix.dirname(legacyPath));
+      }
+      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+      delete completedHashes[legacyPath];
+    }
+    for (const dirPosix of legacyCleanupDirs) {
+      if (dirPosix !== "." && dirPosix.length > 0) {
+        cleanupLegacyAntigravityEmptyDir(cwd, dirPosix);
+      }
+    }
     saveHashes(cwd, completedHashes);
     updateVersionFile(cwd);
     if (configuredPlatforms.includes("zcode")) printZcodeSetupHint();
