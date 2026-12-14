@@ -1828,14 +1828,14 @@ describe("regression: hook JSON format (beta.7)", () => {
   });
 });
 
-describe("regression: SessionStart reinject on clear/compact (MIN-231)", () => {
-  it("[MIN-231] Claude SessionStart hooks cover startup, clear, and compact", () => {
+describe("regression: SessionStart reinject on clear/compact/resume (MIN-231, #75)", () => {
+  it("[MIN-231] Claude SessionStart hooks cover startup, clear, compact, and resume", () => {
     const settings = JSON.parse(claudeSettingsTemplate);
     const matchers = settings.hooks.SessionStart.map(
       (e: { matcher: string }) => e.matcher,
     );
     expect(matchers).toEqual(
-      expect.arrayContaining(["startup", "clear", "compact"]),
+      expect.arrayContaining(["startup", "clear", "compact", "resume"]),
     );
   });
 

@@ -154,8 +154,10 @@ export function preserveCodexAgentModelKeys(
  * - .codex/agents/ — custom agent profiles. Native Codex SubagentStart hooks
  *   push role-specific context; each profile also carries a marker-gated pull
  *   fallback for untrusted or unavailable hooks, so no unconditional prelude.
- * - .codex/hooks/, hooks.json — hooks.json registers UserPromptSubmit for the
- *   main session; SubagentStart is registered for role-specific shared context.
+ * - .codex/hooks/, hooks.json — hooks.json registers SessionStart and
+ *   UserPromptSubmit for the main session, plus SubagentStart for all Codex
+ *   subagents (role-specific context for trellis-* roles, concise workspace
+ *   context for generic roles).
  * - .codex/config.toml — platform config.
  */
 export function collectCodexTemplates(): Map<string, string> {
