@@ -72,8 +72,10 @@ AGENT_RESEARCH = "trellis-research"
 
 # Agents that require a task directory
 AGENTS_REQUIRE_TASK = (AGENT_IMPLEMENT, AGENT_CHECK)
-# All supported agents
-AGENTS_ALL = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
+# Known Trellis-specific roles with dedicated context loaders
+KNOWN_TRELLIS_AGENTS = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
+# Platforms where non-trellis-* subagents receive concise generic context
+GENERIC_SUBAGENT_PLATFORMS = ("codex", "claude", "antigravity")
 
 
 def find_repo_root(start_path: str) -> str | None:
@@ -120,11 +122,20 @@ def _first_workspace_path(input_data: dict) -> str | None:
 
 
 def _detect_platform(input_data: dict) -> str | None:
+    script_parts = set(Path(sys.argv[0]).resolve().parts)
     if _hook_event_name(input_data) == "SubagentStart":
+        if ".codex" in script_parts:
+            return "codex"
+        if ".claude" in script_parts or os.environ.get("CLAUDE_PROJECT_DIR"):
+            return "claude"
         return "codex"
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
     if _is_antigravity_payload(input_data):
+        return "antigravity"
+    if ".codex" in script_parts:
+        return "codex"
+    if ".agents" in script_parts:
         return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
@@ -150,7 +161,6 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).resolve().parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -939,14 +949,110 @@ def _hook_event_name(input_data: dict) -> str:
     )
 
 
-def _codex_subagent_type(input_data: dict) -> str:
-    """Return a Trellis Codex agent type only for a native start event."""
+def _subagent_start_agent_type(input_data: dict) -> str:
+    """Return the subagent role name for a native SubagentStart event."""
     if _hook_event_name(input_data) != "SubagentStart":
         return ""
-    agent_type = _string_value(
-        input_data.get("agent_type") or input_data.get("agentType")
+    return (
+        _string_value(input_data.get("agent_type") or input_data.get("agentType"))
+        or "default"
     )
-    return agent_type if agent_type in AGENTS_ALL else ""
+
+
+def get_generic_subagent_context(
+    repo_root: str,
+    subagent_type: str,
+    *,
+    active_task_dir: str | None = None,
+    caller_workspace: str | None = None,
+    task_workspace: str | None = None,
+) -> str:
+    """Build concise, role-neutral Trellis workspace context for non-trellis-* subagents.
+
+    Does not forge a Trellis-specific role, does not require an active task,
+    and does not inline task manifests or spec files.
+    """
+    trellis_root = Path(repo_root) / DIR_WORKFLOW
+    if not trellis_root.is_dir():
+        return ""
+
+    role_label = subagent_type.strip() or "subagent"
+    lines = [
+        "<!-- trellis-hook-injected -->",
+        "# Trellis Workspace Context",
+        "",
+        f"Subagent role: `{role_label}`",
+        f"Workspace: `{repo_root}`",
+    ]
+    if caller_workspace and task_workspace and caller_workspace != task_workspace:
+        lines.append(f"Caller workspace: `{caller_workspace}`")
+        lines.append(f"Task workspace: `{task_workspace}`")
+    if active_task_dir:
+        lines.append(f"Active task: `{active_task_dir}`")
+
+    spec_root = trellis_root / DIR_SPEC
+    if spec_root.is_dir():
+        try:
+            spec_dirs = sorted(
+                d.name for d in spec_root.iterdir() if d.is_dir() and not d.name.startswith(".")
+            )
+        except OSError:
+            spec_dirs = []
+        spec_summary = f" ({', '.join(spec_dirs)})" if spec_dirs else ""
+        lines.append(f"Spec directory: `{DIR_WORKFLOW}/{DIR_SPEC}/`{spec_summary}")
+        lines.append(
+            f"Discover packages/specs on demand: `python3 ./{DIR_WORKFLOW}/scripts/get_context.py --mode packages`"
+        )
+    if (trellis_root / "workflow.md").is_file():
+        lines.append(f"Workflow guide: `{DIR_WORKFLOW}/workflow.md`")
+
+    lines.extend(
+        [
+            "",
+            "Follow the caller's delegated task instructions directly. Consult relevant guidelines under `.trellis/spec/` on demand.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_generic_subagent_prompt(original_prompt: str, context: str) -> str:
+    """Prepend concise generic Trellis workspace context while preserving the caller prompt."""
+    if not original_prompt:
+        return context
+    return f"{context}\n\n---\n\n{original_prompt}"
+
+
+def _resolve_optional_generic_task(
+    repo_root: str,
+    input_data: dict,
+    *,
+    platform: str | None,
+    allow_environment_context: bool,
+) -> tuple[str | None, str | None, str | None]:
+    """Best-effort active task orientation for generic subagents; never blocks or fails."""
+    if not (Path(repo_root) / DIR_WORKFLOW).is_dir():
+        return None, None, None
+    try:
+        active = _resolve_active_task(
+            repo_root,
+            input_data,
+            platform=platform,
+            allow_single_session_fallback=False,
+            allow_environment_context=allow_environment_context,
+            require_existing=True,
+        )
+        if not active.error and not active.stale and active.resolved_task_path:
+            task_workspace = str(active.task_workspace_root)
+            caller_workspace = str(active.invocation_root)
+            active_task_dir = (
+                active.task_path
+                if active.task_workspace_root == active.invocation_root
+                else str(active.resolved_task_path)
+            )
+            return active_task_dir, caller_workspace, task_workspace
+    except Exception:
+        pass  # Optional active-task orientation for generic subagents; stay fail-open.
+    return None, None, None
 
 
 def build_codex_subagent_context(
@@ -1026,20 +1132,16 @@ def get_task_scope_quality_context(repo_root: str, task_path: Path) -> str:
     return "\n\n".join(parts)
 
 
-def _handle_codex_subagent_start(input_data: dict) -> None:
-    """Emit Codex developer context for a recognised native Trellis subagent.
+def _handle_codex_subagent_start(input_data: dict, platform: str = "codex") -> None:
+    """Emit developer context for native SubagentStart events (Codex / compatible hosts).
 
-    The event supplies the parent session id. Disabling the generic
-    single-session fallback is essential here: native starts must never borrow
-    a task from another Codex window when that parent id is absent or stale.
+    Known Trellis roles receive full task-scoped role context with strict parent
+    session isolation (never borrowing another window's task). Non-trellis-*
+    generic roles receive concise workspace context without requiring an active
+    task and without forging a Trellis role.
     """
-    subagent_type = _codex_subagent_type(input_data)
-    check_profile = _checker_profile(None, input_data) if subagent_type == AGENT_CHECK else None
-    parent_session_id = _string_value(input_data.get("session_id"))
-    if not subagent_type or not parent_session_id:
-        return
-    if check_profile == "invalid_profile":
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "invalid_check_profile: conflicting or unsupported explicit profile"}}))
+    subagent_type = _subagent_start_agent_type(input_data)
+    if not subagent_type:
         return
 
     # Payload cwd first, then our own — some hosts (CodeBuddy IDE 4.10.4)
@@ -1054,10 +1156,52 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
     if not repo_root:
         return
 
+    parent_session_id = _string_value(input_data.get("session_id"))
+
+    if subagent_type not in KNOWN_TRELLIS_AGENTS:
+        active_task_dir: str | None = None
+        caller_workspace: str | None = None
+        task_workspace: str | None = None
+        if parent_session_id:
+            active_task_dir, caller_workspace, task_workspace = _resolve_optional_generic_task(
+                repo_root,
+                {"session_id": parent_session_id},
+                platform=platform,
+                allow_environment_context=False,
+            )
+        context = get_generic_subagent_context(
+            task_workspace or repo_root,
+            subagent_type,
+            active_task_dir=active_task_dir,
+            caller_workspace=caller_workspace,
+            task_workspace=task_workspace,
+        )
+        if not context:
+            return
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "SubagentStart",
+                        "additionalContext": context,
+                    }
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    check_profile = _checker_profile(None, input_data) if subagent_type == AGENT_CHECK else None
+    if not parent_session_id:
+        return
+    if check_profile == "invalid_profile":
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "invalid_check_profile: conflicting or unsupported explicit profile"}}))
+        return
+
     active = _resolve_active_task(
         repo_root,
         {"session_id": parent_session_id},
-        platform="codex",
+        platform=platform,
         allow_single_session_fallback=False,
         allow_environment_context=False,
         require_existing=True,
@@ -1078,7 +1222,7 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
 
     from common.delivery_session import get_current_delivery, planning_directory  # type: ignore[import-not-found]
     query = get_current_delivery(
-        active.invocation_root, {"session_id": parent_session_id}, "codex",
+        active.invocation_root, {"session_id": parent_session_id}, platform,
         allow_environment_context=False,
     )
     if query["kind"] in ("current", "terminal_delivery"):
@@ -1181,7 +1325,7 @@ def _extract_subagent_name(value: Any) -> str:
     if case_name:
         return case_name
 
-    for agent_name in AGENTS_ALL:
+    for agent_name in KNOWN_TRELLIS_AGENTS:
         if agent_name in value:
             return agent_name
 
@@ -1220,9 +1364,8 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     - Kiro: agentSpawn hook, agent_name field at top level
     """
     # Antigravity PreToolUse: camelCase toolCall = {id, name, args}
-    # Only explicit Trellis roles invoked via invoke_subagent are handled;
-    # built-in general subagents (self, research, browser, image-generator) and
-    # other tools pass through untouched.
+    # invoke_subagent receives either Trellis role-specific context or concise
+    # generic workspace context; other tools pass through with decision=allow.
     tool_call = input_data.get("toolCall")
     if isinstance(tool_call, dict):
         tc_name = _string_value(tool_call.get("name"))
@@ -1247,25 +1390,32 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     # Standard format: Task/Agent tool with subagent_type
     tool_name = input_data.get("tool_name", "") or input_data.get("toolName", "")
     if tool_name.lower() in ("task", "agent", "subagent"):
+        raw_prompt = tool_input.get("prompt", "")
         return (
             _extract_subagent_type(tool_input),
-            tool_input.get("prompt", ""),
+            raw_prompt if isinstance(raw_prompt, str) else "",
             tool_input,
         )
 
     # Kiro: agentSpawn hook passes agent_name at top level
     agent_name = input_data.get("agent_name", "")
     if agent_name:
-        return agent_name, tool_input.get("prompt", input_data.get("prompt", "")), tool_input
+        raw_prompt = tool_input.get("prompt", input_data.get("prompt", ""))
+        return (
+            agent_name,
+            raw_prompt if isinstance(raw_prompt, str) else "",
+            tool_input,
+        )
 
     # Gemini CLI: BeforeTool where tool_name IS the agent name
     # (matcher already ensured it's one of our agents)
-    if tool_name in AGENTS_ALL:
-        return tool_name, tool_input.get("prompt", ""), tool_input
+    if tool_name in KNOWN_TRELLIS_AGENTS:
+        raw_prompt = tool_input.get("prompt", "")
+        return tool_name, raw_prompt if isinstance(raw_prompt, str) else "", tool_input
 
     # Copilot CLI: toolName field (camelCase), value might be the agent name
     tool_name_camel = input_data.get("toolName", "")
-    if tool_name_camel in AGENTS_ALL:
+    if tool_name_camel in KNOWN_TRELLIS_AGENTS:
         return tool_name_camel, input_data.get("toolArgs", ""), tool_input
 
     return "", "", tool_input
@@ -1290,9 +1440,9 @@ def main():
     try:
         input_data = json.load(sys.stdin)
     except json.JSONDecodeError:
-        sys.exit(0)
+        _exit_passthrough(_detect_platform({}))
     if not isinstance(input_data, dict):
-        sys.exit(0)
+        _exit_passthrough(_detect_platform({}))
 
     platform = _detect_platform(input_data)
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
@@ -1300,7 +1450,7 @@ def main():
 
     if _hook_event_name(input_data) == "SubagentStart":
         try:
-            _handle_codex_subagent_start(input_data)
+            _handle_codex_subagent_start(input_data, platform=platform or "codex")
         except Exception as error:
             # A native context hook must never prevent Codex from spawning the
             # requested child when its runtime state is unavailable or stale.
@@ -1308,13 +1458,51 @@ def main():
         sys.exit(0)
 
     subagent_type, original_prompt, tool_input = _parse_hook_input(input_data)
-    check_profile = _checker_profile(original_prompt, tool_input) if subagent_type == AGENT_CHECK else None
+    if not subagent_type:
+        tool_name = _string_value(input_data.get("tool_name") or input_data.get("toolName"))
+        if platform == "claude" and tool_name.lower() in ("task", "agent"):
+            subagent_type = "general-purpose"
+        else:
+            _exit_passthrough(platform)
 
-    # Only handle subagent types we care about
-    if subagent_type not in AGENTS_ALL:
-        _exit_passthrough(platform)
     if "<!-- trellis-hook-injected -->" in original_prompt:
         _exit_passthrough(platform)
+
+    if subagent_type not in KNOWN_TRELLIS_AGENTS:
+        if platform not in GENERIC_SUBAGENT_PLATFORMS:
+            _exit_passthrough(platform)
+
+        repo_root = None
+        for candidate in (input_data.get("cwd"), _first_workspace_path(input_data), os.getcwd()):
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            repo_root = find_repo_root(candidate)
+            if repo_root:
+                break
+        if not repo_root:
+            _exit_passthrough(platform)
+
+        active_task_dir, caller_workspace, task_workspace = _resolve_optional_generic_task(
+            repo_root,
+            input_data,
+            platform=platform,
+            allow_environment_context=True,
+        )
+        context = get_generic_subagent_context(
+            task_workspace or repo_root,
+            subagent_type,
+            active_task_dir=active_task_dir,
+            caller_workspace=caller_workspace,
+            task_workspace=task_workspace,
+        )
+        if not context:
+            _exit_passthrough(platform)
+
+        new_prompt = build_generic_subagent_prompt(original_prompt, context)
+        print(json.dumps(_updated_prompt_output(tool_input, new_prompt, platform), ensure_ascii=False))
+        sys.exit(0)
+
+    check_profile = _checker_profile(original_prompt, tool_input) if subagent_type == AGENT_CHECK else None
     if check_profile == "invalid_profile":
         _emit_pre_tool_error(platform, "invalid_check_profile: conflicting or unsupported explicit profile")
         return

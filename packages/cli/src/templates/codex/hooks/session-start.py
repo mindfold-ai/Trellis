@@ -497,6 +497,16 @@ def _build_workflow_toc(workflow_path: Path) -> str:
     return "\n".join(out_lines).rstrip()
 
 
+def _find_trellis_project_dir(start: Path) -> Path | None:
+    cur = start.resolve()
+    while True:
+        if (cur / ".trellis").is_dir():
+            return cur
+        if cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
 def main() -> None:
     if should_skip_injection():
         sys.exit(0)
@@ -506,10 +516,23 @@ def main() -> None:
         hook_input = json.loads(sys.stdin.read())
         if not isinstance(hook_input, dict):
             hook_input = {}
-        project_dir = Path(_normalize_windows_shell_path(hook_input.get("cwd", "."))).resolve()
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, ValueError):
         hook_input = {}
-        project_dir = Path(".").resolve()
+
+    project_dir: Path | None = None
+    first_resolved: Path | None = None
+    for raw_candidate in (hook_input.get("cwd"), "."):
+        if not isinstance(raw_candidate, str) or not raw_candidate.strip():
+            continue
+        resolved = Path(_normalize_windows_shell_path(raw_candidate)).resolve()
+        if first_resolved is None:
+            first_resolved = resolved
+        found = _find_trellis_project_dir(resolved)
+        if found is not None:
+            project_dir = found
+            break
+    if project_dir is None:
+        project_dir = first_resolved or Path(".").resolve()
 
     configure_project_encoding(project_dir)
 

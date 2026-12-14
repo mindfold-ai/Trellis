@@ -1084,9 +1084,14 @@ describe("regression: current-task path normalization", () => {
     expect(parentWins).not.toContain("TOKEN_CODEX_SESSION_B");
   });
 
-  it("[codex-native-subagents] non-Trellis SubagentStart agents stay silent", () => {
+  it("[codex-native-subagents] non-Trellis SubagentStart agents receive concise generic context without forging Trellis roles", () => {
     setupTaskRepo();
     initializeHookGitRepo();
+    writeProjectFile(
+      path.join(".trellis", "tasks", "issue-106", "implement.jsonl"),
+      '{"file":"src/implement-private.md","reason":"must not leak to generic subagent"}\n',
+    );
+    writeProjectFile("src/implement-private.md", "TOKEN_IMPLEMENT_ONLY_PRIVATE\n");
     writeSessionContext("codex_parent-a", ".trellis/tasks/issue-106");
     const injectSubagentContextScript = getSharedHookScripts().find(
       (hook) => hook.name === "inject-subagent-context.py",
@@ -1100,17 +1105,59 @@ describe("regression: current-task path normalization", () => {
       ),
     );
 
-    const output = runPython(
+    // 1. With active parent task: concise generic context, no forged trellis-* role or implement manifest
+    for (const role of ["default", "explorer", "general-purpose-reviewer"]) {
+      const output = runPython(
+        hookPath,
+        JSON.stringify({
+          hook_event_name: "SubagentStart",
+          agent_type: role,
+          session_id: "parent-a",
+          cwd: tmpDir,
+        }),
+      );
+      const parsed = JSON.parse(output) as {
+        hookSpecificOutput?: {
+          hookEventName?: string;
+          additionalContext?: string;
+        };
+      };
+      const context = parsed.hookSpecificOutput?.additionalContext ?? "";
+      expect(parsed.hookSpecificOutput?.hookEventName).toBe("SubagentStart");
+      expect(context).toContain("<!-- trellis-hook-injected -->");
+      expect(context).toContain("# Trellis Workspace Context");
+      expect(context).toContain(`Subagent role: \`${role}\``);
+      expect(context).toContain("Active task: `.trellis/tasks/issue-106`");
+      expect(context).not.toContain("trellis-implement");
+      expect(context).not.toContain("trellis-check");
+      expect(context).not.toContain("TOKEN_IMPLEMENT_ONLY_PRIVATE");
+    }
+
+    // 2. Without active task (unknown session, even with poisoning TRELLIS_CONTEXT_ID and omitted agent_type):
+    // still injects concise generic context and never borrows another session's task
+    const noTaskOutput = runPython(
       hookPath,
       JSON.stringify({
         hook_event_name: "SubagentStart",
-        agent_type: "general-purpose-reviewer",
-        session_id: "parent-a",
+        session_id: "unbound-session",
         cwd: tmpDir,
       }),
+      { TRELLIS_CONTEXT_ID: "codex_parent-a" },
     );
-
-    expect(output.trim()).toBe("");
+    const noTaskParsed = JSON.parse(noTaskOutput) as {
+      hookSpecificOutput?: {
+        hookEventName?: string;
+        additionalContext?: string;
+      };
+    };
+    const noTaskContext = noTaskParsed.hookSpecificOutput?.additionalContext ?? "";
+    expect(noTaskParsed.hookSpecificOutput?.hookEventName).toBe("SubagentStart");
+    expect(noTaskContext).toContain("# Trellis Workspace Context");
+    expect(noTaskContext).toContain("Subagent role: `default`");
+    expect(noTaskContext).not.toContain("Active task:");
+    expect(noTaskContext).not.toContain("issue-106");
+    expect(noTaskContext).not.toContain("trellis-implement");
+    expect(noTaskContext).not.toContain("trellis-check");
   });
 
   it("[session-current-task] Cursor hook uses conversation_id when transcript_path is null", () => {

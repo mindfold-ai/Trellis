@@ -600,7 +600,8 @@ describe("Antigravity live Python hooks: protocol, role decoupling, and session 
       return JSON.parse(raw) as Record<string, unknown>;
     };
 
-    // 4a. Built-in general subagents & unknown custom roles pass through untouched
+    // 4a. Non-trellis-* roles receive concise generic workspace context with explicit decision=allow
+    // Works both with and without an active task, never forging trellis-implement/trellis-check.
     for (const builtin of [
       "self",
       "research",
@@ -608,7 +609,35 @@ describe("Antigravity live Python hooks: protocol, role decoupling, and session 
       "image-generator",
       "custom-non-trellis",
     ]) {
-      expect(runPreToolUse(builtin, "Do general work")).toEqual({
+      const withTaskOut = runPreToolUse(builtin, "Do general work");
+      expect(withTaskOut.decision).toBe("allow");
+      const withTaskPrompt = (withTaskOut.overwrite as { Prompt: string })
+        .Prompt;
+      expect(withTaskPrompt).toContain("<!-- trellis-hook-injected -->");
+      expect(withTaskPrompt).toContain("# Trellis Workspace Context");
+      expect(withTaskPrompt).toContain(`Subagent role: \`${builtin}\``);
+      expect(withTaskPrompt).toContain(`Active task: \`.trellis/tasks/${taskDirName}\``);
+      expect(withTaskPrompt).toContain("Do general work");
+      expect(withTaskPrompt).not.toContain("trellis-implement");
+      expect(withTaskPrompt).not.toContain("trellis-check");
+      expect(withTaskPrompt).not.toContain("Follow minimal sufficient design.");
+
+      // Without an active task: still injects concise generic context and never borrows another session's task
+      const noTaskOut = runPreToolUse(
+        builtin,
+        "Do general work",
+        "conv-with-no-active-task",
+      );
+      expect(noTaskOut.decision).toBe("allow");
+      const noTaskPrompt = (noTaskOut.overwrite as { Prompt: string }).Prompt;
+      expect(noTaskPrompt).toContain("# Trellis Workspace Context");
+      expect(noTaskPrompt).toContain(`Subagent role: \`${builtin}\``);
+      expect(noTaskPrompt).not.toContain("Active task:");
+      expect(noTaskPrompt).not.toContain(taskDirName);
+      expect(noTaskPrompt).toContain("Do general work");
+
+      // Idempotent guard: already-injected generic prompt passes through with decision=allow and no overwrite
+      expect(runPreToolUse(builtin, withTaskPrompt)).toEqual({
         decision: "allow",
       });
     }

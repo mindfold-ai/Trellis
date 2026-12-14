@@ -239,7 +239,7 @@ files.set(
 > - Live-verified Antigravity protojson protocol:
 >   - `SessionStart` and `PreInvocation` receive `conversationId` and `rootConversationId` in stdin; sub-agent sessions (`conversationId != rootConversationId`) return `{}`.
 >   - `PreInvocation` injects `<workflow-state>` via `injectSteps` only when `invocationNum == 0` (including omitted proto3 default `0`) and returns `{}` when `invocationNum >= 1`.
->   - `PreToolUse` (`matcher: "invoke_subagent"`) MUST return `{"decision": "allow"}` even on pass-through — an empty `{}` is treated as a denial by the host. Only explicit Trellis roles (`trellis-implement`, `trellis-check` when an active task exists; `trellis-research` without requiring an active task) return `{"decision": "allow", "overwrite": {"Prompt": "..."}}`. Built-in sub-agents (`self`, `research`, `browser`, `image-generator`) and other roles pass through untouched.
+>   - `PreToolUse` (`matcher: "invoke_subagent"`) MUST return `{"decision": "allow"}` on every exit path — an empty `{}` is treated as a denial by the host. Known Trellis roles (`trellis-implement`, `trellis-check` when an active task exists; `trellis-research` without requiring an active task) receive role-specific context via `{"decision": "allow", "overwrite": {"Prompt": "..."}}`. Non-`trellis-*` generic/unknown sub-agents (`self`, `research`, `browser`, `image-generator`, custom roles) receive concise, role-neutral workspace context via `{"decision": "allow", "overwrite": {"Prompt": "..."}}` without requiring an active task and without forging a Trellis role. Non-`invoke_subagent` tools and already-injected prompts pass through with `{"decision": "allow"}`.
 >   - `active_task.py` detects Antigravity camelCase stdin payloads so hook `conversationId` resolves to `antigravity_<id>`, matching shell `ANTIGRAVITY_CONVERSATION_ID`.
 >   - `trellis update` cleans tracked legacy `.agent/workflows/` and `.agent/skills/` projections while preserving unmanaged user files under `.agent/`.
 
@@ -587,9 +587,19 @@ The native hook path calls this resolver with `platform="codex"`,
 
 #### 3. Contracts
 
-- Generated `.codex/hooks.json` keeps `UserPromptSubmit` and adds a
-  `SubagentStart` matcher for exactly `trellis-implement`, `trellis-check`,
-  and `trellis-research`.
+- Generated `.codex/hooks.json` registers `SessionStart` (calling
+  `.codex/hooks/session-start.py`, `timeout: 30`, no narrow matcher so both
+  `startup` and `resume` fire), `UserPromptSubmit`, and a matcher-free
+  `SubagentStart` (calling `.codex/hooks/inject-subagent-context.py`) so both
+  known Trellis roles (`trellis-implement`, `trellis-check`,
+  `trellis-research`) and generic/non-`trellis-*` roles (`default`, `explorer`,
+  custom roles) receive context.
+- Generated `.claude/settings.json` registers `SessionStart` matchers for
+  `startup`, `clear`, `compact`, and `resume`, and routes `PreToolUse`
+  (`Task` / `Agent`) through `inject-subagent-context.py` for both known
+  Trellis roles and generic/non-`trellis-*` roles (`Explore`,
+  `general-purpose`, etc.). Cursor's existing hook behavior (generic subagents
+  untouched) remains unchanged.
 - Codex hook input uses parent `session_id`, `agent_type`, and `cwd`. A valid
   result is JSON with
   `hookSpecificOutput.hookEventName="SubagentStart"` and
@@ -633,7 +643,7 @@ The native hook path calls this resolver with `platform="codex"`,
 | referenced full-output file cannot be read | child uses its role-specific `Active task:` pull fallback |
 | no saved-output notice and marker is absent | child uses its role-specific `Active task:` pull fallback |
 | stale/missing task, malformed hook JSON, or unexpected error | fail open; Codex still starts the child |
-| non-Trellis `agent_type` | no Trellis output |
+| non-Trellis `agent_type` (Codex / Claude / Antigravity) | emit concise, role-neutral workspace context (`# Trellis Workspace Context`, no active task required, never forged as `trellis-implement`/`trellis-check`, never borrowing another session's task) |
 
 #### 5. Good / Base / Bad Cases
 
@@ -648,8 +658,8 @@ The native hook path calls this resolver with `platform="codex"`,
 
 #### 6. Tests Required
 
-- Parse generated Hook config and assert both event registrations plus the
-  narrowed matcher.
+- Parse generated Hook config and assert `SessionStart`, `UserPromptSubmit`,
+  and matcher-free `SubagentStart` registrations.
 - Black-box the shared hook for valid, unknown, malformed, concurrent, and
   non-Trellis subagents; assert the output envelope, marker, ordering, and
   environment-override isolation.
@@ -1185,7 +1195,7 @@ Platform's native sub-agent-start hook delivers context before the child runs. M
 | ------------- | ------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code   | `PreToolUse` + matcher `Task`/`Agent` | `updatedInput.prompt`                   |
 | CodeBuddy     | `PreToolUse` + matcher `Task`         | `modifiedInput.prompt` (same as Claude) |
-| Codex         | `SubagentStart` + exact Trellis-role matcher | `hookSpecificOutput.additionalContext`; child-side pull fallback |
+| Codex         | `SubagentStart` (matcher-free, all roles) | `hookSpecificOutput.additionalContext` (role-specific for `trellis-*`, concise workspace context for generic roles); child-side pull fallback |
 | Cursor        | `preToolUse` + matcher `Task          | Subagent`                               | `updated_input.prompt` (Cursor staff marked Task prompt mutation fixed on 2026-04-07; current Cursor may emit native sub-agent calls as tool name `Subagent`, and native Task args may encode custom agents as `subagent_type.custom.name`) |
 | Factory Droid | `PreToolUse` + matcher `Task`         | `updatedInput.prompt`                   |
 | Kiro          | per-agent `agentSpawn` hook           | direct stdout context                   |

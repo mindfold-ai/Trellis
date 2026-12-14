@@ -987,8 +987,9 @@ describe("regression: Codex uses native SubagentStart context delivery", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("installs the native context hook and preserves the main-session workflow hook", () => {
+  it("installs the native context hook, SessionStart, and main-session workflow hook", () => {
     const hooks = fs.readdirSync(path.join(tmpDir, ".codex", "hooks"));
+    expect(hooks).toContain("session-start.py");
     expect(hooks).toContain("inject-subagent-context.py");
     expect(hooks).toContain("inject-workflow-state.py");
 
@@ -996,6 +997,10 @@ describe("regression: Codex uses native SubagentStart context delivery", () => {
       fs.readFileSync(path.join(tmpDir, ".codex", "hooks.json"), "utf-8"),
     ) as {
       hooks: {
+        SessionStart?: {
+          matcher?: string;
+          hooks?: { command?: string; timeout?: number }[];
+        }[];
         UserPromptSubmit?: unknown[];
         SubagentStart?: {
           matcher?: string;
@@ -1003,12 +1008,17 @@ describe("regression: Codex uses native SubagentStart context delivery", () => {
         }[];
       };
     };
+    const sessionStart = config.hooks.SessionStart?.[0];
     const subagentStart = config.hooks.SubagentStart?.[0];
 
-    expect(config.hooks.UserPromptSubmit).toBeDefined();
-    expect(subagentStart?.matcher).toBe(
-      "^(?:trellis-implement|trellis-check|trellis-research)$",
+    expect(sessionStart).toBeDefined();
+    expect(sessionStart?.matcher).toBeUndefined();
+    expect(sessionStart?.hooks?.[0]?.command).toContain(
+      ".codex/hooks/session-start.py",
     );
+    expect(sessionStart?.hooks?.[0]?.timeout).toBeGreaterThanOrEqual(30);
+    expect(config.hooks.UserPromptSubmit).toBeDefined();
+    expect(subagentStart?.matcher).toBeUndefined();
     expect(subagentStart?.hooks?.[0]?.command).toContain(
       ".codex/hooks/inject-subagent-context.py",
     );
