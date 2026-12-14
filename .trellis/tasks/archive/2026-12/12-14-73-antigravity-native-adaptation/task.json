@@ -1,0 +1,30 @@
+{
+  "id": "73-antigravity-native-adaptation",
+  "name": "73-antigravity-native-adaptation",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 73,
+    "disposition": "exact_source"
+  },
+  "title": "Antigravity 平台原生适配：统一 .agents/ 目录、生命周期 Hooks 与会话身份",
+  "description": "完成 castbox/Trellis#73：将 Antigravity 平台定义迁移至 .agents/，实现平台无关的生命周期 Hooks 与角色解耦，统一 active_task.py 会话身份，并在升级时清理旧 .agent/ 受管投影。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-14",
+  "completedAt": "2026-12-14",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {},
+  "branch": "feat/73-antigravity-native-adaptation"
+}
