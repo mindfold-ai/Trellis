@@ -31,7 +31,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 # Context injection is read-only, including import caches in a user workspace.
 sys.dont_write_bytecode = True
@@ -1271,7 +1271,7 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     return "", "", tool_input
 
 
-def _exit_passthrough(platform: str | None) -> None:
+def _exit_passthrough(platform: str | None) -> NoReturn:
     if platform == "antigravity":
         # Antigravity PreToolUse requires an explicit "decision" field; an
         # empty `{}` is treated as a denial by the host hook runner.

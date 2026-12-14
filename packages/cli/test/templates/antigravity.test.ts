@@ -2,7 +2,7 @@ import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { init } from "../../src/commands/init.js";
 import { update } from "../../src/commands/update.js";
 import {
@@ -287,6 +287,19 @@ describe("Antigravity standalone init, coexistence, and upgrade migration", () =
     fs.writeFileSync(path.join(tmpDir, ".trellis", ".version"), VERSION);
 
     expect(getConfiguredPlatforms(tmpDir).has("antigravity")).toBe(true);
+
+    // Dry-run must surface legacy .agent/ paths without deleting them
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      await update({ dryRun: true });
+      const dryRunOutput = logSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+      expect(dryRunOutput).toContain(legacyWorkflow);
+      expect(dryRunOutput).toContain(legacySkill);
+    } finally {
+      logSpy.mockRestore();
+    }
+    expect(fs.existsSync(path.join(tmpDir, legacyWorkflow))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, legacySkill))).toBe(true);
 
     await update({ force: true });
 

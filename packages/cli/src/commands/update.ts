@@ -745,7 +745,10 @@ function collectUnchangedFileHashRepairs(
 /**
  * Print change summary
  */
-function printChangeSummary(changes: ChangeAnalysis): void {
+function printChangeSummary(
+  changes: ChangeAnalysis,
+  legacyCleanupPaths: readonly string[] = [],
+): void {
   console.log("\nScanning for changes...\n");
 
   if (changes.newFiles.length > 0) {
@@ -760,6 +763,14 @@ function printChangeSummary(changes: ChangeAnalysis): void {
     console.log(chalk.cyan("  Template updated (will auto-update):"));
     for (const file of changes.autoUpdateFiles) {
       console.log(chalk.cyan(`    ↑ ${file.relativePath}`));
+    }
+    console.log("");
+  }
+
+  if (legacyCleanupPaths.length > 0) {
+    console.log(chalk.yellow("  Legacy managed files (will remove):"));
+    for (const relativePath of legacyCleanupPaths) {
+      console.log(chalk.yellow(`    - ${relativePath}`));
     }
     console.log("");
   }
@@ -1166,7 +1177,7 @@ export async function update(options: UpdateOptions): Promise<void> {
     if (action === "create-new") assertProjectPath(file.path + ".new", cwd);
   }
 
-  printChangeSummary(changes);
+  printChangeSummary(changes, legacyAntigravityPaths);
   if (options.dryRun) {
     console.log(chalk.gray("[Dry run] No changes made."));
     return;

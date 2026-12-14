@@ -118,40 +118,21 @@ def _is_antigravity_payload(input_data: dict) -> bool:
 
 
 def _is_antigravity_subsession(input_data: dict) -> bool:
-    """Return True when the Antigravity host natively marks a sub-agent session."""
-    if input_data.get("isSubagent") is True:
-        return True
-    parent_id = input_data.get("parentConversationId")
-    if isinstance(parent_id, str) and parent_id.strip():
-        return True
+    """Return True when the Antigravity host marks a sub-agent session.
+
+    Live-verified on Antigravity Desktop: SessionStart and PreInvocation receive
+    both ``conversationId`` and ``rootConversationId`` in stdin, with distinct
+    values for child sub-agent sessions and equal values for the main session.
+    """
     conv_id = input_data.get("conversationId")
     root_id = input_data.get("rootConversationId")
-    if (
+    return (
         isinstance(conv_id, str)
         and isinstance(root_id, str)
-        and conv_id.strip()
-        and root_id.strip()
+        and bool(conv_id.strip())
+        and bool(root_id.strip())
         and conv_id.strip() != root_id.strip()
-    ):
-        return True
-    raw_meta = os.environ.get("ANTIGRAVITY_SOURCE_METADATA")
-    if raw_meta:
-        try:
-            meta = json.loads(raw_meta)
-        except (json.JSONDecodeError, ValueError):
-            meta = None
-        if isinstance(meta, dict):
-            m_conv = meta.get("conversationId")
-            m_root = meta.get("rootConversationId")
-            if (
-                isinstance(m_conv, str)
-                and isinstance(m_root, str)
-                and m_conv.strip()
-                and m_root.strip()
-                and m_conv.strip() != m_root.strip()
-            ):
-                return True
-    return False
+    )
 
 
 def _first_workspace_path(input_data: dict) -> str | None:
