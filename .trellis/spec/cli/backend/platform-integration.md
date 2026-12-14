@@ -224,13 +224,24 @@ files.set(
 
 > Note: Kilo uses `resolveCommands()` + `resolveSkills()` to generate workflows and skills. No physical template files needed.
 
-**Workflows pattern** (Antigravity):
+**Antigravity pattern** (shared skills + `.agents/hooks.json` + shared hooks):
 
-| Directory               | Contents                                         |
-| ----------------------- | ------------------------------------------------ |
-| (no template directory) | Antigravity derives from Codex skills at runtime |
+| Directory                          | Contents                                                      |
+| ---------------------------------- | ------------------------------------------------------------- |
+| `src/templates/antigravity/`       | Root directory                                                |
+| `src/templates/antigravity/index.ts` | Uses `createTemplateReader(import.meta.url)` — exports `getHooksConfig()` |
+| `src/templates/antigravity/hooks.json` | Single top-level `"trellis"` block (`SessionStart`, `PreInvocation`, `PreToolUse`) |
 
-> Note: Antigravity has no physical template files. `collectAntigravityTemplates()` (`antigravity.ts:9-15`) is a single `collectBothTemplates()` call against `src/templates/common/` — commands become `.agent/workflows/{name}.md`, skills become `.agent/skills/trellis-{name}/SKILL.md`. **There is no coupling to Codex**; `.codex/skills/` holds only user content and deleting Trellis's Codex skill templates (2026-08-05) changed nothing here. The config dir is `.agent/workflows` with `.agent/skills` as an extra managed path. Workflows are triggered with `/workflow-name` slash commands.
+> Note: Antigravity uses `.agents/` as its customization root (`configDir: ".agents"`, `supportsAgentSkills: true`, `hasPythonHooks: true`, `hasHooks: true`, `agentCapable: true`).
+> - Skills are projected to `.agents/skills/` via `resolveAllAsSkillsNeutral()` + `resolveBundledSkills()` so shared skills stay byte-identical to Codex, Gemini CLI, Pi, Kimi, and DSH. `getConfiguredPlatforms()` excludes `.agents/skills/*` from exclusive platform ownership so installing another `.agents/skills/` writer never falsely detects Antigravity.
+> - Shared hook scripts (`session-start.py`, `inject-workflow-state.py`, `inject-subagent-context.py`) are installed under `.agents/hooks/` and invoked via `./hooks/<script>.py` (Antigravity executes hook commands with CWD set to `.agents/`).
+> - `.agents/hooks.json` maintains only the top-level `"trellis"` key; `preserveAntigravityUserHooks()` preserves user top-level keys and `"trellis.enabled"` across `init` and `update`, and `scrubAntigravityHooksJson()` removes only `"trellis"` on `uninstall`.
+> - Live-verified Antigravity protojson protocol:
+>   - `SessionStart` and `PreInvocation` receive `conversationId` and `rootConversationId` in stdin; sub-agent sessions (`conversationId != rootConversationId`) return `{}`.
+>   - `PreInvocation` injects `<workflow-state>` via `injectSteps` only when `invocationNum == 0` (including omitted proto3 default `0`) and returns `{}` when `invocationNum >= 1`.
+>   - `PreToolUse` (`matcher: "invoke_subagent"`) MUST return `{"decision": "allow"}` even on pass-through — an empty `{}` is treated as a denial by the host. Only explicit Trellis roles (`trellis-implement`, `trellis-check` when an active task exists; `trellis-research` without requiring an active task) return `{"decision": "allow", "overwrite": {"Prompt": "..."}}`. Built-in sub-agents (`self`, `research`, `browser`, `image-generator`) and other roles pass through untouched.
+>   - `active_task.py` detects Antigravity camelCase stdin payloads so hook `conversationId` resolves to `antigravity_<id>`, matching shell `ANTIGRAVITY_CONVERSATION_ID`.
+>   - `trellis update` cleans tracked legacy `.agent/workflows/` and `.agent/skills/` projections while preserving unmanaged user files under `.agent/`.
 
 **Copilot pattern** (prompts + hooks):
 

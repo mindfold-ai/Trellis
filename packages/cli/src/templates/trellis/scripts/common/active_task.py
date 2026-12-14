@@ -295,6 +295,23 @@ def _lookup_string(data: dict[str, Any], keys: tuple[str, ...]) -> str | None:
     return None
 
 
+def _is_antigravity_payload(platform_input: dict[str, Any]) -> bool:
+    """Detect Antigravity camelCase protojson hook payloads."""
+    if isinstance(platform_input.get("workspacePaths"), list):
+        return True
+    if _string_value(platform_input.get("artifactDirectoryPath")):
+        return True
+    if "invocationNum" in platform_input or isinstance(platform_input.get("toolCall"), dict):
+        return True
+    if _string_value(platform_input.get("conversationId")) and (
+        _string_value(platform_input.get("hookEventName"))
+        or _string_value(platform_input.get("transcriptPath"))
+        or _string_value(platform_input.get("modelName"))
+    ):
+        return True
+    return False
+
+
 def _detect_platform(platform_input: dict[str, Any] | None, platform: str | None) -> str:
     if platform:
         return _sanitize_key(platform) or "session"
@@ -305,6 +322,8 @@ def _detect_platform(platform_input: dict[str, Any] | None, platform: str | None
                 return _sanitize_key(value) or "session"
         if _string_value(platform_input.get("cursor_version")):
             return "cursor"
+        if _is_antigravity_payload(platform_input):
+            return "antigravity"
     return "session"
 
 

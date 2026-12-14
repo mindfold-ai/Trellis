@@ -251,11 +251,14 @@ def _has_subagent_platform(repo_root: Path) -> bool:
     Detected by probing well-known config directories at the repo root. Codex
     counts by default through ``codex.dispatch_mode: auto`` (including the
     legacy ``sub-agent`` alias); explicit inline mode loads context through
-    skills, not JSONL.
+    skills, not JSONL. Antigravity uses `.agents/hooks.json` as its platform
+    marker (`.agents/skills/` alone is shared and does not imply Antigravity).
     """
     for config_dir in _SUBAGENT_CONFIG_DIRS:
         if (repo_root / config_dir).is_dir():
             return True
+    if (repo_root / ".agents" / "hooks.json").is_file():
+        return True
     if (repo_root / _CODEX_CONFIG_DIR).is_dir():
         return get_codex_dispatch_mode(repo_root) == "auto"
     return False

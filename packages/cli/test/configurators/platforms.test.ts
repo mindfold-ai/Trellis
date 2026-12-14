@@ -642,29 +642,33 @@ describe("configurePlatform", () => {
     }
   });
 
-  it("configurePlatform('antigravity') creates .agent/workflows directory", async () => {
+  it("configurePlatform('antigravity') creates .agents/skills, .agents/hooks, and .agents/hooks.json", async () => {
     await configurePlatform("antigravity", tmpDir);
-    expect(fs.existsSync(path.join(tmpDir, ".agent", "workflows"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents", "skills"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents", "hooks"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents", "hooks.json"))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(tmpDir, ".agent"))).toBe(false);
   });
 
-  it("configurePlatform('antigravity') writes all workflow templates from common source", async () => {
+  it("configurePlatform('antigravity') writes neutral shared skills and trellis hooks.json", async () => {
     await configurePlatform("antigravity", tmpDir);
 
-    const expected = resolveCommands(AI_TOOLS.antigravity.templateContext);
-    const workflowsRoot = path.join(tmpDir, ".agent", "workflows");
-    const actualNames = fs
-      .readdirSync(workflowsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name.replace(/\.md$/, ""))
-      .sort();
-
-    expect(actualNames).toEqual(expected.map((c) => c.name).sort());
-
-    for (const cmd of expected) {
-      const workflowPath = path.join(workflowsRoot, `${cmd.name}.md`);
-      expect(fs.existsSync(workflowPath)).toBe(true);
-      expect(fs.readFileSync(workflowPath, "utf-8")).toBe(cmd.content);
-    }
+    const hooksConfig = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".agents", "hooks.json"), "utf-8"),
+    ) as Record<string, unknown>;
+    expect(Object.keys(hooksConfig)).toEqual(["trellis"]);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agents", "skills", "trellis-check", "SKILL.md"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agents", "skills", "trellis-start", "SKILL.md"),
+      ),
+    ).toBe(false);
   });
 
   it("configurePlatform('devin') creates .devin/workflows directory", async () => {

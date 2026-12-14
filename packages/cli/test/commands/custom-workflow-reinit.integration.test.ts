@@ -179,11 +179,13 @@ describe("user-managed workflow ownership across reinit and update", () => {
     const newPaths = Object.keys(hashesAfter).filter(
       (file) => !(file in hashesBefore),
     );
-    expect(newPaths.every((file) => file.startsWith(".agent/"))).toBe(true);
+    expect(newPaths.every((file) => file.startsWith(".agents/"))).toBe(true);
     expect(hashesAfter[unownedPath]).toBeUndefined();
     expect(fs.readFileSync(unownedFile, "utf8")).toBe("{}\n");
     expect(hashesAfter[".agent/workflows/business.md"]).toBeUndefined();
-    expect(hashesAfter[".agent/workflows/start.md"]).toBeDefined();
+    expect(hashesAfter[".agents/hooks.json"]).toBeDefined();
+    expect(hashesAfter[".agents/hooks/session-start.py"]).toBeDefined();
+    expect(hashesAfter[".agents/skills/trellis-check/SKILL.md"]).toBeDefined();
     expect(fs.readFileSync(editedScriptPath, "utf8")).toBe(editedScriptBytes);
     assertCustomPreserved(CUSTOM_DELIVERY);
   });

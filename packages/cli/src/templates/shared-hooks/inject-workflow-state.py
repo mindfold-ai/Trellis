@@ -98,9 +98,76 @@ def find_trellis_root(start: Path) -> Optional[Path]:
 # Active task discovery
 # ---------------------------------------------------------------------------
 
+def _is_antigravity_payload(input_data: dict) -> bool:
+    """Detect Antigravity camelCase protojson hook payloads."""
+    if isinstance(input_data.get("workspacePaths"), list):
+        return True
+    artifact_dir = input_data.get("artifactDirectoryPath")
+    if isinstance(artifact_dir, str) and artifact_dir.strip():
+        return True
+    if "invocationNum" in input_data or isinstance(input_data.get("toolCall"), dict):
+        return True
+    conv_id = input_data.get("conversationId")
+    if isinstance(conv_id, str) and conv_id.strip():
+        if any(
+            isinstance(input_data.get(k), str) and input_data[k].strip()
+            for k in ("hookEventName", "transcriptPath", "modelName")
+        ):
+            return True
+    return False
+
+
+def _is_antigravity_subsession(input_data: dict) -> bool:
+    """Return True when the Antigravity host natively marks a sub-agent session."""
+    if input_data.get("isSubagent") is True:
+        return True
+    parent_id = input_data.get("parentConversationId")
+    if isinstance(parent_id, str) and parent_id.strip():
+        return True
+    conv_id = input_data.get("conversationId")
+    root_id = input_data.get("rootConversationId")
+    if (
+        isinstance(conv_id, str)
+        and isinstance(root_id, str)
+        and conv_id.strip()
+        and root_id.strip()
+        and conv_id.strip() != root_id.strip()
+    ):
+        return True
+    raw_meta = os.environ.get("ANTIGRAVITY_SOURCE_METADATA")
+    if raw_meta:
+        try:
+            meta = json.loads(raw_meta)
+        except (json.JSONDecodeError, ValueError):
+            meta = None
+        if isinstance(meta, dict):
+            m_conv = meta.get("conversationId")
+            m_root = meta.get("rootConversationId")
+            if (
+                isinstance(m_conv, str)
+                and isinstance(m_root, str)
+                and m_conv.strip()
+                and m_root.strip()
+                and m_conv.strip() != m_root.strip()
+            ):
+                return True
+    return False
+
+
+def _first_workspace_path(input_data: dict) -> str | None:
+    workspace_paths = input_data.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        for entry in workspace_paths:
+            if isinstance(entry, str) and entry.strip():
+                return entry.strip()
+    return None
+
+
 def _detect_platform(input_data: dict) -> str | None:
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    if _is_antigravity_payload(input_data):
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -125,7 +192,7 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
+    script_parts = set(Path(sys.argv[0]).resolve().parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -146,6 +213,10 @@ def _detect_platform(input_data: dict) -> str | None:
         return "trae"
     if ".zcode" in script_parts:
         return "zcode"
+    if ".agents" in script_parts:
+        return "antigravity"
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_AGENT"):
+        return "antigravity"
     return None
 
 
@@ -432,26 +503,49 @@ def _load_hook_input() -> dict:
 
 
 def main() -> int:
+    data = _load_hook_input()
+    platform = _detect_platform(data)
+
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
+        if platform == "antigravity":
+            print("{}")
         return 0
 
-    data = _load_hook_input()
+    if platform == "antigravity":
+        if _is_antigravity_subsession(data):
+            print("{}")
+            return 0
+        raw_inv = data.get("invocationNum", 0)
+        try:
+            inv_num = int(raw_inv) if not isinstance(raw_inv, bool) else 0
+        except (TypeError, ValueError):
+            inv_num = 0
+        if inv_num >= 1:
+            print("{}")
+            return 0
 
-    cwd_str = data.get("cwd") or os.getcwd()
-    cwd = Path(cwd_str)
-
-    root = find_trellis_root(cwd)
+    root = None
+    for candidate in (data.get("cwd"), _first_workspace_path(data), os.getcwd()):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        root = find_trellis_root(Path(candidate))
+        if root is not None:
+            break
     if root is None:
+        if platform == "antigravity":
+            print("{}")
         return 0  # not a Trellis project
 
     active = _resolve_active_task(root, data)
     task_root = getattr(active, "task_workspace_root", None) or root
     config = _read_trellis_config(task_root)
-    if prompt_has_skip_keyword(data.get("prompt", ""), _resolve_skip_keyword(config)):
+    user_prompt = data.get("prompt") or data.get("lastUserInput") or ""
+    if prompt_has_skip_keyword(user_prompt, _resolve_skip_keyword(config)):
+        if platform == "antigravity":
+            print("{}")
         return 0  # user opted out of the per-turn breadcrumb for this turn
 
     templates = load_breadcrumbs(task_root)
-    platform = _detect_platform(data)
     task = get_active_task(root, data, active)
     if task is None:
         # No active task — still emit a breadcrumb nudging AI toward
@@ -485,6 +579,23 @@ def main() -> int:
     # hookSpecificOutput JSON path below unchanged.
     if platform == "kiro":
         print(breadcrumb)
+        return 0
+
+    if platform == "antigravity":
+        print(
+            json.dumps(
+                {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": breadcrumb,
+                            }
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     # Gemini CLI 0.40.x rejects "UserPromptSubmit" — its per-turn event is
