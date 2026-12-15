@@ -203,6 +203,12 @@ describe("Issue #75: multi-platform lifecycle hooks and generic subagent injecti
   it("injects concise generic context for Claude Explore/general-purpose/unnamed Agent calls while preserving trellis-* roles", () => {
     const sessionId = "claude-sub-75";
     const taskDirName = setupTaskInRepo(tmpDir, `claude_${sessionId}`, "claude-sub");
+    const otherSessionId = "claude-other-75";
+    const otherTaskDirName = setupTaskInRepo(
+      tmpDir,
+      `claude_${otherSessionId}`,
+      "claude-other",
+    );
     const hookPath = path.join(
       tmpDir,
       ".claude",
@@ -214,6 +220,7 @@ describe("Issue #75: multi-platform lifecycle hooks and generic subagent injecti
       toolName: "Agent" | "Task",
       toolInput: Record<string, unknown>,
       sid = sessionId,
+      envOverrides: Record<string, string | undefined> = {},
     ): Record<string, unknown> => {
       const raw = runPython(hookPath, [], {
         cwd: tmpDir,
@@ -224,16 +231,18 @@ describe("Issue #75: multi-platform lifecycle hooks and generic subagent injecti
           session_id: sid,
           cwd: tmpDir,
         }),
-        env: { CLAUDE_PROJECT_DIR: tmpDir },
+        env: { CLAUDE_PROJECT_DIR: tmpDir, ...envOverrides },
       });
       return raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
     };
 
-    // 1. Explore without active task: gets concise generic context, never forged as trellis-*
+    // 1. Explore without active task (even with ambient poisoning TRELLIS_CONTEXT_ID):
+    // gets concise generic context, never borrows another session's task, never forged as trellis-*
     const exploreNoTask = runClaudePreToolUse(
       "Agent",
       { subagent_type: "Explore", prompt: "Inspect repo hooks" },
       "claude-unbound-session",
+      { TRELLIS_CONTEXT_ID: `claude_${sessionId}` },
     );
     const exploreNoTaskPrompt = (
       exploreNoTask.hookSpecificOutput as {
@@ -245,15 +254,22 @@ describe("Issue #75: multi-platform lifecycle hooks and generic subagent injecti
     expect(exploreNoTaskPrompt).toContain("Subagent role: `Explore`");
     expect(exploreNoTaskPrompt).toContain("Inspect repo hooks");
     expect(exploreNoTaskPrompt).not.toContain("Active task:");
+    expect(exploreNoTaskPrompt).not.toContain(taskDirName);
     expect(exploreNoTaskPrompt).not.toContain("trellis-implement");
     expect(exploreNoTaskPrompt).not.toContain("trellis-check");
     expect(exploreNoTaskPrompt).not.toContain("TOKEN_MULTIPLATFORM_GUIDE");
 
-    // 2. general-purpose with active task: includes Active task orientation, does NOT inline implement.jsonl
-    const gpWithTask = runClaudePreToolUse("Agent", {
-      subagent_type: "general-purpose",
-      prompt: "Summarize module boundaries",
-    });
+    // 2. general-purpose with active task + poisoning TRELLIS_CONTEXT_ID from another session:
+    // resolves session_id's own task, never leaks otherSessionId's task, does NOT inline implement.jsonl
+    const gpWithTask = runClaudePreToolUse(
+      "Agent",
+      {
+        subagent_type: "general-purpose",
+        prompt: "Summarize module boundaries",
+      },
+      sessionId,
+      { TRELLIS_CONTEXT_ID: `claude_${otherSessionId}` },
+    );
     const gpPrompt = (
       gpWithTask.hookSpecificOutput as {
         updatedInput?: { prompt?: string };
@@ -261,6 +277,7 @@ describe("Issue #75: multi-platform lifecycle hooks and generic subagent injecti
     )?.updatedInput?.prompt;
     expect(gpPrompt).toContain("Subagent role: `general-purpose`");
     expect(gpPrompt).toContain(`Active task: \`.trellis/tasks/${taskDirName}\``);
+    expect(gpPrompt).not.toContain(otherTaskDirName);
     expect(gpPrompt).toContain("Summarize module boundaries");
     expect(gpPrompt).not.toContain("TOKEN_MULTIPLATFORM_GUIDE");
     expect(gpPrompt).not.toContain("trellis-implement");
@@ -342,6 +359,70 @@ describe("Issue #75: multi-platform lifecycle hooks and generic subagent injecti
     expect(claudeNullParsed.hookSpecificOutput?.updatedInput?.prompt).toContain(
       "# Trellis Workspace Context",
     );
+
+    // Antigravity generic subagent session isolation & non-workspace built-in passthrough
+    const agyConvA = "agy-conv-a";
+    const agyConvB = "agy-conv-b";
+    const agyTaskA = setupTaskInRepo(tmpDir, `antigravity_${agyConvA}`, "agy-a");
+    const agyTaskB = setupTaskInRepo(tmpDir, `antigravity_${agyConvB}`, "agy-b");
+
+    const runAgySubagent = (
+      typeName: string,
+      conversationId: string,
+      envOverrides: Record<string, string | undefined> = {},
+    ): Record<string, unknown> => {
+      const raw = runPython(agyHookPath, [], {
+        cwd: agentsDir,
+        stdin: JSON.stringify({
+          conversationId,
+          workspacePaths: [tmpDir],
+          hookEventName: "PreToolUse",
+          cwd: tmpDir,
+          toolCall: {
+            id: "t-sub",
+            name: "invoke_subagent",
+            args: { TypeName: typeName, Prompt: "Subagent task" },
+          },
+        }),
+        env: envOverrides,
+      });
+      return JSON.parse(raw) as Record<string, unknown>;
+    };
+
+    // browser and image-generator pass through with decision=allow and no Prompt overwrite
+    for (const passthroughRole of ["browser", "image-generator"]) {
+      expect(runAgySubagent(passthroughRole, agyConvA)).toEqual({
+        decision: "allow",
+      });
+      expect(runAgySubagent(passthroughRole, "agy-unbound")).toEqual({
+        decision: "allow",
+      });
+    }
+
+    // self and research still inject generic context and ignore external TRELLIS_CONTEXT_ID
+    for (const workspaceRole of ["self", "research"]) {
+      const boundIsolated = runAgySubagent(workspaceRole, agyConvA, {
+        TRELLIS_CONTEXT_ID: `antigravity_${agyConvB}`,
+      });
+      expect(boundIsolated.decision).toBe("allow");
+      const boundPrompt = (boundIsolated.overwrite as { Prompt: string })
+        .Prompt;
+      expect(boundPrompt).toContain("# Trellis Workspace Context");
+      expect(boundPrompt).toContain(`Subagent role: \`${workspaceRole}\``);
+      expect(boundPrompt).toContain(`Active task: \`.trellis/tasks/${agyTaskA}\``);
+      expect(boundPrompt).not.toContain(agyTaskB);
+
+      const unboundIsolated = runAgySubagent(workspaceRole, "agy-unbound", {
+        TRELLIS_CONTEXT_ID: `antigravity_${agyConvA}`,
+      });
+      expect(unboundIsolated.decision).toBe("allow");
+      const unboundPrompt = (unboundIsolated.overwrite as { Prompt: string })
+        .Prompt;
+      expect(unboundPrompt).toContain("# Trellis Workspace Context");
+      expect(unboundPrompt).toContain(`Subagent role: \`${workspaceRole}\``);
+      expect(unboundPrompt).not.toContain("Active task:");
+      expect(unboundPrompt).not.toContain(agyTaskA);
+    }
 
     // TRELLIS_HOOKS=0 on Antigravity still explicitly returns decision=allow
     const disabledRaw = runPython(agyHookPath, [], {
