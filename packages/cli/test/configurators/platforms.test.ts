@@ -338,11 +338,11 @@ describe("configurePlatform", () => {
     }
   });
 
-  it("configurePlatform and collectTemplates agree under Windows python rendering", async () => {
+  it.each(["python", "py -3"])("configurePlatform and collectTemplates agree under Windows %s rendering", async (command) => {
     // `collectPlatformTemplates` rewrites python3 → python for the whole map in
     // one place; `configure` has to reach the same bytes. A site that writes
     // raw content is invisible on macOS/Linux, where the rewrite is a no-op.
-    setResolvedPythonCommand("python");
+    setResolvedPythonCommand(command);
     try {
       for (const id of PLATFORM_IDS) {
         const platformDir = fs.mkdtempSync(
@@ -642,29 +642,33 @@ describe("configurePlatform", () => {
     }
   });
 
-  it("configurePlatform('antigravity') creates .agent/workflows directory", async () => {
+  it("configurePlatform('antigravity') creates .agents/skills, .agents/hooks, and .agents/hooks.json", async () => {
     await configurePlatform("antigravity", tmpDir);
-    expect(fs.existsSync(path.join(tmpDir, ".agent", "workflows"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents", "skills"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents", "hooks"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agents", "hooks.json"))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(tmpDir, ".agent"))).toBe(false);
   });
 
-  it("configurePlatform('antigravity') writes all workflow templates from common source", async () => {
+  it("configurePlatform('antigravity') writes neutral shared skills and trellis hooks.json", async () => {
     await configurePlatform("antigravity", tmpDir);
 
-    const expected = resolveCommands(AI_TOOLS.antigravity.templateContext);
-    const workflowsRoot = path.join(tmpDir, ".agent", "workflows");
-    const actualNames = fs
-      .readdirSync(workflowsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name.replace(/\.md$/, ""))
-      .sort();
-
-    expect(actualNames).toEqual(expected.map((c) => c.name).sort());
-
-    for (const cmd of expected) {
-      const workflowPath = path.join(workflowsRoot, `${cmd.name}.md`);
-      expect(fs.existsSync(workflowPath)).toBe(true);
-      expect(fs.readFileSync(workflowPath, "utf-8")).toBe(cmd.content);
-    }
+    const hooksConfig = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".agents", "hooks.json"), "utf-8"),
+    ) as Record<string, unknown>;
+    expect(Object.keys(hooksConfig)).toEqual(["trellis"]);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agents", "skills", "trellis-check", "SKILL.md"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agents", "skills", "trellis-start", "SKILL.md"),
+      ),
+    ).toBe(false);
   });
 
   it("configurePlatform('devin') creates .devin/workflows directory", async () => {
@@ -968,8 +972,8 @@ describe("configurePlatform", () => {
     // CodeRabbit hardening: short child timeout, session isolation, UTF-8 bytes, full log preserve
     expect(hookPy).toContain("timeout=5");
     expect(hookPy).not.toContain("timeout=15");
-    expect(hookPy).toContain("_current_session_ids");
-    expect(hookPy).toContain("never pick by mtime");
+    expect(hookPy).toContain("return resolve_active_task(repo");
+    expect(hookPy).toContain("task_workspace_root");
     expect(hookPy).not.toContain("st_mtime");
     expect(hookPy).toContain('encoded = text.encode("utf-8")');
     expect(hookPy).toContain("full_context = build_context");
@@ -1054,7 +1058,7 @@ describe("configurePlatform", () => {
         path.join(tmpDir, ".dsh", "skills", "trellis-start", "SKILL.md"),
         "utf-8",
       ),
-    ).toContain("--platform dsh");
+    ).toContain("get_context.py --mode continuation");
 
     // Shared workflow skills land in .agents/skills/, entry skills stay private
     expect(

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Strict TypeScript and ESLint verification"}
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "Platform hook protocol and subagent injection verification"}
+{"file": ".trellis/spec/cli/backend/uninstall-scrubbers.md", "reason": "Verify uninstall preserves user custom hooks across all platforms"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Test structure, isolation, and regression standards"}

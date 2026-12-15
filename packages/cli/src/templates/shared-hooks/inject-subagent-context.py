@@ -28,9 +28,13 @@ warnings.filterwarnings("ignore")
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+
+# Context injection is read-only, including import caches in a user workspace.
+sys.dont_write_bytecode = True
 
 # Hook hosts send UTF-8 JSON regardless of the process locale.
 _stdin_reconfigure = getattr(sys.stdin, "reconfigure", None)
@@ -68,30 +72,73 @@ AGENT_RESEARCH = "trellis-research"
 
 # Agents that require a task directory
 AGENTS_REQUIRE_TASK = (AGENT_IMPLEMENT, AGENT_CHECK)
-# All supported agents
-AGENTS_ALL = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
+# Known Trellis-specific roles with dedicated context loaders
+KNOWN_TRELLIS_AGENTS = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
+# Platforms where non-trellis-* subagents receive concise generic context
+GENERIC_SUBAGENT_PLATFORMS = ("codex", "claude", "antigravity")
+# Built-in Antigravity non-workspace subagents whose prompts must pass through untouched
+ANTIGRAVITY_PASSTHROUGH_SUBAGENTS = ("browser", "image-generator")
 
 
 def find_repo_root(start_path: str) -> str | None:
     """
-    Find git repo root from start_path upwards
+    Find the nearest Trellis workspace or Git repo root from start_path upwards.
 
     Returns:
         Repo root path, or None if not found
     """
     current = Path(start_path).resolve()
     while current != current.parent:
-        if (current / ".git").exists():
+        if (current / ".trellis").is_dir() or (current / ".git").exists():
             return str(current)
         current = current.parent
     return None
 
 
+def _is_antigravity_payload(input_data: dict) -> bool:
+    """Detect Antigravity camelCase protojson hook payloads."""
+    if isinstance(input_data.get("workspacePaths"), list):
+        return True
+    artifact_dir = input_data.get("artifactDirectoryPath")
+    if isinstance(artifact_dir, str) and artifact_dir.strip():
+        return True
+    if "invocationNum" in input_data or isinstance(input_data.get("toolCall"), dict):
+        return True
+    conv_id = input_data.get("conversationId")
+    if isinstance(conv_id, str) and conv_id.strip():
+        if any(
+            isinstance(input_data.get(k), str) and input_data[k].strip()
+            for k in ("hookEventName", "transcriptPath", "modelName")
+        ):
+            return True
+    return False
+
+
+def _first_workspace_path(input_data: dict) -> str | None:
+    workspace_paths = input_data.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        for entry in workspace_paths:
+            if isinstance(entry, str) and entry.strip():
+                return entry.strip()
+    return None
+
+
 def _detect_platform(input_data: dict) -> str | None:
+    script_parts = set(Path(sys.argv[0]).resolve().parts)
     if _hook_event_name(input_data) == "SubagentStart":
+        if ".codex" in script_parts:
+            return "codex"
+        if ".claude" in script_parts or os.environ.get("CLAUDE_PROJECT_DIR"):
+            return "claude"
         return "codex"
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    if _is_antigravity_payload(input_data):
+        return "antigravity"
+    if ".codex" in script_parts:
+        return "codex"
+    if ".agents" in script_parts:
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -116,7 +163,6 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -133,10 +179,14 @@ def _detect_platform(input_data: dict) -> str | None:
         return "kiro"
     if ".zcode" in script_parts:
         return "zcode"
+    if ".agents" in script_parts:
+        return "antigravity"
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("ANTIGRAVITY_AGENT"):
+        return "antigravity"
     return None
 
 
-def get_current_task(
+def _resolve_active_task(
     repo_root: str,
     input_data: dict,
     *,
@@ -144,15 +194,12 @@ def get_current_task(
     allow_single_session_fallback: bool = True,
     allow_environment_context: bool = True,
     require_existing: bool = False,
-) -> str | None:
+):
     """Resolve current task directory through the unified active task resolver."""
     scripts_dir = Path(repo_root) / DIR_WORKFLOW / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    try:
-        from common.active_task import resolve_active_task  # type: ignore[import-not-found]
-    except Exception:
-        return None
+    from common.active_task import resolve_active_task  # type: ignore[import-not-found]
 
     active = resolve_active_task(
         Path(repo_root),
@@ -161,7 +208,14 @@ def get_current_task(
         allow_single_session_fallback=allow_single_session_fallback,
         allow_environment_context=allow_environment_context,
     )
-    if require_existing and active.stale:
+    return active
+
+
+def get_current_task(repo_root: str, input_data: dict, **kwargs) -> str | None:
+    """Relative-reference compatibility reader; injection uses ActiveTask fields."""
+    active = _resolve_active_task(repo_root, input_data, **kwargs)
+    if active.error or active.stale:
+        print(f"Trellis task binding error: {active.error or 'stale binding'}", file=sys.stderr)
         return None
     return active.task_path
 
@@ -379,7 +433,8 @@ def _materialize_directory(
         md_files = sorted(
             f
             for f in os.listdir(full_path)
-            if f.endswith(".md") and os.path.isfile(os.path.join(full_path, f))
+            if f.endswith(".md")
+            and os.path.isfile(os.path.join(full_path, f))
         )
         for filename in md_files[:max_files]:
             relative_path = os.path.join(dir_path, filename)
@@ -681,8 +736,25 @@ All the information you need has been prepared for you:
 - Report list of modified/created files when done"""
 
 
-def build_check_prompt(original_prompt: str, context: str) -> str:
+def build_check_prompt(original_prompt: str, context: str, profile: str = "quality") -> str:
     """Build complete prompt for Check"""
+    if profile in ("delivery_check", "delivery_review"):
+        obligations = (
+            "Independent read-only full-range review. Do not edit, self-fix, record gates or dispatch implementation. Report findings to the declared full_review owner."
+            if profile == "delivery_review" else
+            "Follow the active workflow Check owner and exact candidate. Mechanical fixes return to implementation for candidate refresh before any pass."
+        )
+        return f"""<!-- trellis-hook-injected -->
+# Formal Delivery Carrier
+Profile: {profile}
+{obligations}
+Require exact DeliveryKey, candidate, PlanningRoot and applicable owner inputs.
+Carrier identity grants no additional semantic writer.
+
+{context}
+
+## Your Task
+{original_prompt}"""
     return f"""<!-- trellis-hook-injected -->
 # Check Agent Task
 
@@ -879,14 +951,110 @@ def _hook_event_name(input_data: dict) -> str:
     )
 
 
-def _codex_subagent_type(input_data: dict) -> str:
-    """Return a Trellis Codex agent type only for a native start event."""
+def _subagent_start_agent_type(input_data: dict) -> str:
+    """Return the subagent role name for a native SubagentStart event."""
     if _hook_event_name(input_data) != "SubagentStart":
         return ""
-    agent_type = _string_value(
-        input_data.get("agent_type") or input_data.get("agentType")
+    return (
+        _string_value(input_data.get("agent_type") or input_data.get("agentType"))
+        or "default"
     )
-    return agent_type if agent_type in AGENTS_ALL else ""
+
+
+def get_generic_subagent_context(
+    repo_root: str,
+    subagent_type: str,
+    *,
+    active_task_dir: str | None = None,
+    caller_workspace: str | None = None,
+    task_workspace: str | None = None,
+) -> str:
+    """Build concise, role-neutral Trellis workspace context for non-trellis-* subagents.
+
+    Does not forge a Trellis-specific role, does not require an active task,
+    and does not inline task manifests or spec files.
+    """
+    trellis_root = Path(repo_root) / DIR_WORKFLOW
+    if not trellis_root.is_dir():
+        return ""
+
+    role_label = subagent_type.strip() or "subagent"
+    lines = [
+        "<!-- trellis-hook-injected -->",
+        "# Trellis Workspace Context",
+        "",
+        f"Subagent role: `{role_label}`",
+        f"Workspace: `{repo_root}`",
+    ]
+    if caller_workspace and task_workspace and caller_workspace != task_workspace:
+        lines.append(f"Caller workspace: `{caller_workspace}`")
+        lines.append(f"Task workspace: `{task_workspace}`")
+    if active_task_dir:
+        lines.append(f"Active task: `{active_task_dir}`")
+
+    spec_root = trellis_root / DIR_SPEC
+    if spec_root.is_dir():
+        try:
+            spec_dirs = sorted(
+                d.name for d in spec_root.iterdir() if d.is_dir() and not d.name.startswith(".")
+            )
+        except OSError:
+            spec_dirs = []
+        spec_summary = f" ({', '.join(spec_dirs)})" if spec_dirs else ""
+        lines.append(f"Spec directory: `{DIR_WORKFLOW}/{DIR_SPEC}/`{spec_summary}")
+        lines.append(
+            f"Discover packages/specs on demand: `python3 ./{DIR_WORKFLOW}/scripts/get_context.py --mode packages`"
+        )
+    if (trellis_root / "workflow.md").is_file():
+        lines.append(f"Workflow guide: `{DIR_WORKFLOW}/workflow.md`")
+
+    lines.extend(
+        [
+            "",
+            "Follow the caller's delegated task instructions directly. Consult relevant guidelines under `.trellis/spec/` on demand.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_generic_subagent_prompt(original_prompt: str, context: str) -> str:
+    """Prepend concise generic Trellis workspace context while preserving the caller prompt."""
+    if not original_prompt:
+        return context
+    return f"{context}\n\n---\n\n{original_prompt}"
+
+
+def _resolve_optional_generic_task(
+    repo_root: str,
+    input_data: dict,
+    *,
+    platform: str | None,
+    allow_environment_context: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Best-effort active task orientation for generic subagents; never blocks or fails."""
+    if not (Path(repo_root) / DIR_WORKFLOW).is_dir():
+        return None, None, None
+    try:
+        active = _resolve_active_task(
+            repo_root,
+            input_data,
+            platform=platform,
+            allow_single_session_fallback=False,
+            allow_environment_context=allow_environment_context,
+            require_existing=True,
+        )
+        if not active.error and not active.stale and active.resolved_task_path:
+            task_workspace = str(active.task_workspace_root)
+            caller_workspace = str(active.invocation_root)
+            active_task_dir = (
+                active.task_path
+                if active.task_workspace_root == active.invocation_root
+                else str(active.resolved_task_path)
+            )
+            return active_task_dir, caller_workspace, task_workspace
+    except Exception:
+        pass  # Optional active-task orientation for generic subagents; stay fail-open.
+    return None, None, None
 
 
 def build_codex_subagent_context(
@@ -910,16 +1078,72 @@ Active task: {task_dir}
 {context}"""
 
 
-def _handle_codex_subagent_start(input_data: dict) -> None:
-    """Emit Codex developer context for a recognised native Trellis subagent.
+def _is_legacy_task_record(task_path: Path) -> bool:
+    """Only an explicitly legacy record may use root Task artifacts."""
+    from common.io import read_json_checked  # type: ignore[import-not-found]
+    record, _reason = read_json_checked(task_path / "task.json")
+    return record is not None and "schema_version" not in record
 
-    The event supplies the parent session id. Disabling the generic
-    single-session fallback is essential here: native starts must never borrow
-    a task from another Codex window when that parent id is absent or stale.
+
+def _is_legacy_delivery_query(query: dict, task_path: Path) -> bool:
+    return query.get("code") == "unsupported_task_schema" and _is_legacy_task_record(task_path)
+
+
+def _checker_profile(prompt: str | None, metadata: dict) -> str:
+    """Only an explicit profile field or whole dispatch line selects a gate.
+
+    Codex SubagentStart normally has no prompt/profile. Its unspecified envelope
+    may carry Task scope, but cannot assert a formal Check or Review dispatch.
     """
-    subagent_type = _codex_subagent_type(input_data)
-    parent_session_id = _string_value(input_data.get("session_id"))
-    if not subagent_type or not parent_session_id:
+    values = []
+    if "profile" in metadata:
+        values.append(metadata["profile"])
+    if isinstance(prompt, str):
+        values.extend(re.findall(r"^Profile: ([a-z_]+)\s*$", prompt, re.MULTILINE))
+    if not values:
+        return "unspecified" if prompt is None else "quality"
+    if len(set(str(value) for value in values)) != 1 or values[0] not in ("quality", "delivery_check", "delivery_review"):
+        return "invalid_profile"
+    return values[0]
+
+
+def get_task_scope_quality_context(repo_root: str, task_path: Path) -> str:
+    """Read exact Task acceptance only; no root development-plan fallback."""
+    from common.io import read_json_checked  # type: ignore[import-not-found]
+    from common.task_artifacts import artifact_context, authority_locator  # type: ignore[import-not-found]
+    record, reason = read_json_checked(task_path / "task.json")
+    if record is None or record.get("schema_version") != "2.0":
+        raise ValueError(f"task_scope_context_invalid: {reason}")
+    key = {"task_id": record["id"], "lifecycle_generation": record["lifecycle_generation"]}
+    scope = record["accepted_scope"]
+    parts = [
+        "Context mode: task_scope_only\n"
+        "Quality/evidence verification only. No formal Delivery context was loaded.\n"
+        "Do not record lifecycle results, select a Delivery, or use root Task artifacts as Delivery planning.\n"
+        "If the actual dispatch is delivery_check or delivery_review, stop with delivery_selection_required.\n"
+        f"TaskKey: {json.dumps(key)}\nAccepted Task scope: {json.dumps(scope)}",
+    ]
+    if scope and not re.match(r"[a-z][a-z0-9+.-]*://", scope["locator"], re.I):
+        locator = authority_locator(scope, artifact_context(task_path, Path(repo_root), record))
+        limits = _get_limits(repo_root)
+        block = _materialize_artifact(repo_root, locator, "Accepted Task scope (quality only)",
+                                      "Task acceptance context; current contents are not a formal gate result",
+                                      limits, _Budget(limits["max_total_bytes"]))
+        if block:
+            parts.append(block)
+    return "\n\n".join(parts)
+
+
+def _handle_codex_subagent_start(input_data: dict, platform: str = "codex") -> None:
+    """Emit developer context for native SubagentStart events (Codex / compatible hosts).
+
+    Known Trellis roles receive full task-scoped role context with strict parent
+    session isolation (never borrowing another window's task). Non-trellis-*
+    generic roles receive concise workspace context without requiring an active
+    task and without forging a Trellis role.
+    """
+    subagent_type = _subagent_start_agent_type(input_data)
+    if not subagent_type:
         return
 
     # Payload cwd first, then our own — some hosts (CodeBuddy IDE 4.10.4)
@@ -934,15 +1158,90 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
     if not repo_root:
         return
 
-    task_dir = get_current_task(
+    parent_session_id = _string_value(input_data.get("session_id"))
+
+    if subagent_type not in KNOWN_TRELLIS_AGENTS:
+        active_task_dir: str | None = None
+        caller_workspace: str | None = None
+        task_workspace: str | None = None
+        if parent_session_id:
+            active_task_dir, caller_workspace, task_workspace = _resolve_optional_generic_task(
+                repo_root,
+                {"session_id": parent_session_id},
+                platform=platform,
+                allow_environment_context=False,
+            )
+        context = get_generic_subagent_context(
+            task_workspace or repo_root,
+            subagent_type,
+            active_task_dir=active_task_dir,
+            caller_workspace=caller_workspace,
+            task_workspace=task_workspace,
+        )
+        if not context:
+            return
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "SubagentStart",
+                        "additionalContext": context,
+                    }
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    check_profile = _checker_profile(None, input_data) if subagent_type == AGENT_CHECK else None
+    if not parent_session_id:
+        return
+    if check_profile == "invalid_profile":
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "invalid_check_profile: conflicting or unsupported explicit profile"}}))
+        return
+
+    active = _resolve_active_task(
         repo_root,
         {"session_id": parent_session_id},
-        platform="codex",
+        platform=platform,
         allow_single_session_fallback=False,
         allow_environment_context=False,
         require_existing=True,
     )
-    if not task_dir:
+    if active.error or active.stale:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "SubagentStart",
+            "additionalContext": f"Trellis task binding error: {active.error or 'stale binding'}",
+        }}))
+        return
+    if not active.resolved_task_path:
+        return
+    repo_root = str(active.task_workspace_root)
+    task_dir = (
+        active.task_path if active.task_workspace_root == active.invocation_root
+        else str(active.resolved_task_path)
+    )
+
+    from common.delivery_session import get_current_delivery, planning_directory  # type: ignore[import-not-found]
+    query = get_current_delivery(
+        active.invocation_root, {"session_id": parent_session_id}, platform,
+        allow_environment_context=False,
+    )
+    if query["kind"] in ("current", "terminal_delivery"):
+        task_dir = str(planning_directory(active.resolved_task_path, active.task_workspace_root, query["key"]["delivery_id"]))
+    elif query["kind"] == "error" and not _is_legacy_delivery_query(query, active.resolved_task_path):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": f"Trellis Delivery context error: {query['code']}: {query['message']}"}}))
+        return
+    elif query["kind"] == "no_current_delivery":
+        if subagent_type == AGENT_CHECK and check_profile in ("quality", "unspecified"):
+            context = get_task_scope_quality_context(repo_root, active.resolved_task_path)
+            context = f"Caller workspace: {active.invocation_root}\nTask workspace: {repo_root}\n\n{context}"
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "SubagentStart",
+                "additionalContext": build_codex_subagent_context(subagent_type, task_dir, context),
+            }}, ensure_ascii=False))
+            return
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": "delivery_selection_required: no implementation/check context without an explicitly selected Delivery"}}))
         return
 
     if subagent_type in AGENTS_REQUIRE_TASK:
@@ -960,6 +1259,16 @@ def _handle_codex_subagent_start(input_data: dict) -> None:
     if not context:
         return
 
+    if subagent_type == AGENT_CHECK:
+        if check_profile in ("delivery_check", "delivery_review"):
+            context = build_check_prompt("", context, check_profile)
+        else:
+            context = "Quality context only; hook envelope does not assert a formal gate dispatch.\n" + context
+
+    context = (
+        f"Caller workspace: {active.invocation_root}\n"
+        f"Task workspace: {repo_root}\n\n{context}"
+    )
     output = {
         "hookSpecificOutput": {
             "hookEventName": "SubagentStart",
@@ -1018,7 +1327,7 @@ def _extract_subagent_name(value: Any) -> str:
     if case_name:
         return case_name
 
-    for agent_name in AGENTS_ALL:
+    for agent_name in KNOWN_TRELLIS_AGENTS:
         if agent_name in value:
             return agent_name
 
@@ -1056,6 +1365,24 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     - Gemini CLI: tool_name IS the agent name (BeforeTool matcher already filtered)
     - Kiro: agentSpawn hook, agent_name field at top level
     """
+    # Antigravity PreToolUse: camelCase toolCall = {id, name, args}
+    # invoke_subagent receives either Trellis role-specific context or concise
+    # generic workspace context; other tools pass through with decision=allow.
+    tool_call = input_data.get("toolCall")
+    if isinstance(tool_call, dict):
+        tc_name = _string_value(tool_call.get("name"))
+        tc_args = tool_call.get("args")
+        if not isinstance(tc_args, dict):
+            tc_args = {}
+        if tc_name == "invoke_subagent":
+            tc_prompt = tc_args.get("Prompt", "")
+            return (
+                _string_value(tc_args.get("TypeName")),
+                tc_prompt if isinstance(tc_prompt, str) else "",
+                tc_args,
+            )
+        return "", "", tc_args
+
     tool_input = input_data.get("tool_input", {})
     if not isinstance(tool_input, dict):
         tool_input = input_data.get("toolInput", {})
@@ -1065,93 +1392,181 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     # Standard format: Task/Agent tool with subagent_type
     tool_name = input_data.get("tool_name", "") or input_data.get("toolName", "")
     if tool_name.lower() in ("task", "agent", "subagent"):
+        raw_prompt = tool_input.get("prompt", "")
         return (
             _extract_subagent_type(tool_input),
-            tool_input.get("prompt", ""),
+            raw_prompt if isinstance(raw_prompt, str) else "",
             tool_input,
         )
 
     # Kiro: agentSpawn hook passes agent_name at top level
     agent_name = input_data.get("agent_name", "")
     if agent_name:
-        return agent_name, tool_input.get("prompt", input_data.get("prompt", "")), tool_input
+        raw_prompt = tool_input.get("prompt", input_data.get("prompt", ""))
+        return (
+            agent_name,
+            raw_prompt if isinstance(raw_prompt, str) else "",
+            tool_input,
+        )
 
     # Gemini CLI: BeforeTool where tool_name IS the agent name
     # (matcher already ensured it's one of our agents)
-    if tool_name in AGENTS_ALL:
-        return tool_name, tool_input.get("prompt", ""), tool_input
+    if tool_name in KNOWN_TRELLIS_AGENTS:
+        raw_prompt = tool_input.get("prompt", "")
+        return tool_name, raw_prompt if isinstance(raw_prompt, str) else "", tool_input
 
     # Copilot CLI: toolName field (camelCase), value might be the agent name
     tool_name_camel = input_data.get("toolName", "")
-    if tool_name_camel in AGENTS_ALL:
+    if tool_name_camel in KNOWN_TRELLIS_AGENTS:
         return tool_name_camel, input_data.get("toolArgs", ""), tool_input
 
     return "", "", tool_input
 
 
-def main():
-    if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
-        sys.exit(0)
+def _exit_passthrough(platform: str | None) -> NoReturn:
+    if platform == "antigravity":
+        # Antigravity PreToolUse requires an explicit "decision" field; an
+        # empty `{}` is treated as a denial by the host hook runner.
+        print('{"decision": "allow"}')
+    sys.exit(0)
 
+
+def _emit_pre_tool_error(platform: str | None, message: str) -> None:
+    if platform == "antigravity":
+        print(json.dumps({"decision": "allow", "reason": message}, ensure_ascii=False))
+    else:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": message}}))
+
+
+def main():
     try:
         input_data = json.load(sys.stdin)
     except json.JSONDecodeError:
-        sys.exit(0)
+        _exit_passthrough(_detect_platform({}))
     if not isinstance(input_data, dict):
-        sys.exit(0)
+        _exit_passthrough(_detect_platform({}))
+
+    platform = _detect_platform(input_data)
+    if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
+        _exit_passthrough(platform)
 
     if _hook_event_name(input_data) == "SubagentStart":
         try:
-            _handle_codex_subagent_start(input_data)
-        except Exception:
+            _handle_codex_subagent_start(input_data, platform=platform or "codex")
+        except Exception as error:
             # A native context hook must never prevent Codex from spawning the
             # requested child when its runtime state is unavailable or stale.
-            pass
+            print(f"Trellis task context error: {error}", file=sys.stderr)
         sys.exit(0)
 
     subagent_type, original_prompt, tool_input = _parse_hook_input(input_data)
-    cwd = input_data.get("cwd", os.getcwd())
+    if not subagent_type:
+        tool_name = _string_value(input_data.get("tool_name") or input_data.get("toolName"))
+        if platform == "claude" and tool_name.lower() in ("task", "agent"):
+            subagent_type = "general-purpose"
+        else:
+            _exit_passthrough(platform)
 
-    # Only handle subagent types we care about
-    if subagent_type not in AGENTS_ALL:
+    if "<!-- trellis-hook-injected -->" in original_prompt:
+        _exit_passthrough(platform)
+
+    if subagent_type not in KNOWN_TRELLIS_AGENTS:
+        if platform not in GENERIC_SUBAGENT_PLATFORMS:
+            _exit_passthrough(platform)
+        if platform == "antigravity" and subagent_type in ANTIGRAVITY_PASSTHROUGH_SUBAGENTS:
+            _exit_passthrough(platform)
+
+        repo_root = None
+        for candidate in (input_data.get("cwd"), _first_workspace_path(input_data), os.getcwd()):
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            repo_root = find_repo_root(candidate)
+            if repo_root:
+                break
+        if not repo_root:
+            _exit_passthrough(platform)
+
+        active_task_dir, caller_workspace, task_workspace = _resolve_optional_generic_task(
+            repo_root,
+            input_data,
+            platform=platform,
+            allow_environment_context=False,
+        )
+        context = get_generic_subagent_context(
+            task_workspace or repo_root,
+            subagent_type,
+            active_task_dir=active_task_dir,
+            caller_workspace=caller_workspace,
+            task_workspace=task_workspace,
+        )
+        if not context:
+            _exit_passthrough(platform)
+
+        new_prompt = build_generic_subagent_prompt(original_prompt, context)
+        print(json.dumps(_updated_prompt_output(tool_input, new_prompt, platform), ensure_ascii=False))
         sys.exit(0)
 
-    # Find repo root
-    repo_root = find_repo_root(cwd)
+    check_profile = _checker_profile(original_prompt, tool_input) if subagent_type == AGENT_CHECK else None
+    if check_profile == "invalid_profile":
+        _emit_pre_tool_error(platform, "invalid_check_profile: conflicting or unsupported explicit profile")
+        return
+
+    # Find repo root (stdin cwd -> workspacePaths[0] -> process cwd)
+    repo_root = None
+    for candidate in (input_data.get("cwd"), _first_workspace_path(input_data), os.getcwd()):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        repo_root = find_repo_root(candidate)
+        if repo_root:
+            break
     if not repo_root:
-        sys.exit(0)
+        _exit_passthrough(platform)
 
     # Get current task directory (research doesn't require it)
-    task_dir = get_current_task(
+    active = _resolve_active_task(
         repo_root,
         input_data,
+        platform=platform,
         allow_single_session_fallback=True,
     )
+    if active.error or active.stale:
+        _emit_pre_tool_error(platform, f"Trellis task binding error: {active.error or 'stale binding'}")
+        return
+    task_dir = (
+        active.task_path if active.task_workspace_root == active.invocation_root
+        else str(active.resolved_task_path) if active.resolved_task_path else None
+    )
+    repo_root = str(active.task_workspace_root or repo_root)
+
+    if active.resolved_task_path:
+        from common.delivery_session import get_current_delivery, planning_directory  # type: ignore[import-not-found]
+        query = get_current_delivery(active.invocation_root, input_data, platform=platform)
+        if query["kind"] in ("current", "terminal_delivery"):
+            task_dir = str(planning_directory(active.resolved_task_path, active.task_workspace_root, query["key"]["delivery_id"]))
+        elif query["kind"] == "error" and not _is_legacy_delivery_query(query, active.resolved_task_path):
+            _emit_pre_tool_error(platform, f"Trellis Delivery context error: {query['code']}: {query['message']}")
+            return
+        elif query["kind"] == "no_current_delivery":
+            if subagent_type == AGENT_CHECK and check_profile == "quality":
+                context = get_task_scope_quality_context(repo_root, active.resolved_task_path)
+                new_prompt = build_check_prompt(original_prompt, context)
+                new_prompt += f"\n\nCaller workspace: {active.invocation_root}\nTask workspace: {repo_root}"
+                print(json.dumps(_updated_prompt_output(tool_input, new_prompt, platform), ensure_ascii=False))
+                return
+            _emit_pre_tool_error(platform, "delivery_selection_required: no implementation/check context without an explicitly selected Delivery")
+            return
+        elif not _is_legacy_task_record(active.resolved_task_path):
+            _emit_pre_tool_error(platform, f"context_required: exact session identity is required for Delivery context ({query['kind']}); no Task-root planning context was loaded")
+            return
 
     # implement/check need task directory
     if subagent_type in AGENTS_REQUIRE_TASK:
         if not task_dir:
-            sys.exit(0)
-        # Contain the pointer before reading anything through it. `task.py` now
-        # refuses to store a ref that leaves the repo, but a session file
-        # written before that fix can still hold one, and `trellis update`
-        # does not rewrite session files — so a poisoned pointer outlives the
-        # upgrade that closed the writer. This is the last hop before the
-        # task's prd.md/design.md reach the model prompt, so it checks again.
-        try:
-            root_real = os.path.realpath(repo_root)
-            # `.trellis` may itself be a symlink into a store outside the
-            # repo (#567); its real location is a second legitimate base.
-            workflow_real = os.path.realpath(os.path.join(repo_root, ".trellis"))
-            task_dir_full = os.path.realpath(os.path.join(repo_root, task_dir))
-            if not _real_path_contained(root_real, task_dir_full) and not (
-                _real_path_contained(workflow_real, task_dir_full)
-            ):
-                sys.exit(0)
-        except OSError:
-            sys.exit(0)
-        if not os.path.exists(task_dir_full):
-            sys.exit(0)
+            _exit_passthrough(platform)
+        # The resolver validates live worktree membership and the effective
+        # tasks root, including supported external tasks-directory symlinks.
+        if not os.path.isdir(os.path.join(repo_root, task_dir)):
+            _exit_passthrough(platform)
 
     # Check for [finish] marker in prompt (check agent with finish context)
     is_finish_phase = "[finish]" in original_prompt.lower()
@@ -1163,29 +1578,45 @@ def main():
         new_prompt = build_implement_prompt(original_prompt, context)
     elif subagent_type == AGENT_CHECK:
         assert task_dir is not None  # validated above
-        if is_finish_phase:
+        if is_finish_phase and check_profile == "quality":
             # Finish phase: use finish context (lighter, focused on final verification)
             context = get_finish_context(repo_root, task_dir)
             new_prompt = build_finish_prompt(original_prompt, context)
         else:
             # Regular check phase: use check context (full specs for self-fix loop)
             context = get_check_context(repo_root, task_dir)
-            new_prompt = build_check_prompt(original_prompt, context)
+            new_prompt = build_check_prompt(original_prompt, context, check_profile or "quality")
     elif subagent_type == AGENT_RESEARCH:
         # Research can work without task directory
         context = get_research_context(repo_root, task_dir)
         new_prompt = build_research_prompt(original_prompt, context)
     else:
-        sys.exit(0)
+        _exit_passthrough(platform)
 
     if not context:
-        sys.exit(0)
+        _exit_passthrough(platform)
 
+    new_prompt += (
+        f"\n\nCaller workspace: {active.invocation_root}\n"
+        f"Task workspace: {repo_root}"
+    )
     # Return updated input. Most platforms ignore unrecognized fields, so we
-    # include multiple formats. ZCode is stricter; live probing confirmed the
-    # nested Claude-compatible shape below reaches the sub-agent prompt.
+    # include multiple formats. ZCode and Antigravity are stricter.
+    print(json.dumps(_updated_prompt_output(tool_input, new_prompt, platform), ensure_ascii=False))
+    sys.exit(0)
+
+
+def _updated_prompt_output(tool_input: dict, new_prompt: str, platform: str | None) -> dict:
+    """Preserve each host's existing prompt-replacement envelope."""
+    if platform == "antigravity":
+        return {
+            "decision": "allow",
+            "overwrite": {
+                "Prompt": new_prompt,
+            },
+        }
     updated = {**tool_input, "prompt": new_prompt}
-    if _detect_platform(input_data) == "zcode":
+    if platform == "zcode":
         output = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -1208,8 +1639,7 @@ def main():
             "updatedInput": updated,
         }
 
-    print(json.dumps(output, ensure_ascii=False))
-    sys.exit(0)
+    return output
 
 
 if __name__ == "__main__":
