@@ -76,6 +76,8 @@ AGENTS_REQUIRE_TASK = (AGENT_IMPLEMENT, AGENT_CHECK)
 KNOWN_TRELLIS_AGENTS = (AGENT_IMPLEMENT, AGENT_CHECK, AGENT_RESEARCH)
 # Platforms where non-trellis-* subagents receive concise generic context
 GENERIC_SUBAGENT_PLATFORMS = ("codex", "claude", "antigravity")
+# Built-in Antigravity non-workspace subagents whose prompts must pass through untouched
+ANTIGRAVITY_PASSTHROUGH_SUBAGENTS = ("browser", "image-generator")
 
 
 def find_repo_root(start_path: str) -> str | None:
@@ -1027,7 +1029,7 @@ def _resolve_optional_generic_task(
     input_data: dict,
     *,
     platform: str | None,
-    allow_environment_context: bool,
+    allow_environment_context: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
     """Best-effort active task orientation for generic subagents; never blocks or fails."""
     if not (Path(repo_root) / DIR_WORKFLOW).is_dir():
@@ -1471,6 +1473,8 @@ def main():
     if subagent_type not in KNOWN_TRELLIS_AGENTS:
         if platform not in GENERIC_SUBAGENT_PLATFORMS:
             _exit_passthrough(platform)
+        if platform == "antigravity" and subagent_type in ANTIGRAVITY_PASSTHROUGH_SUBAGENTS:
+            _exit_passthrough(platform)
 
         repo_root = None
         for candidate in (input_data.get("cwd"), _first_workspace_path(input_data), os.getcwd()):
@@ -1486,7 +1490,7 @@ def main():
             repo_root,
             input_data,
             platform=platform,
-            allow_environment_context=True,
+            allow_environment_context=False,
         )
         context = get_generic_subagent_context(
             task_workspace or repo_root,

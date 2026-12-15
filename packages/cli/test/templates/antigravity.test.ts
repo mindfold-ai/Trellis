@@ -570,6 +570,7 @@ describe("Antigravity live Python hooks: protocol, role decoupling, and session 
       prompt: string,
       conversationId = convId,
       toolName = "invoke_subagent",
+      envOverrides: Record<string, string | undefined> = {},
     ) => {
       const raw = runPython(
         path.join(agentsDir, "hooks", "inject-subagent-context.py"),
@@ -594,21 +595,17 @@ describe("Antigravity live Python hooks: protocol, role decoupling, and session 
           env: {
             ANTIGRAVITY_CONVERSATION_ID: undefined,
             TRELLIS_CONTEXT_ID: undefined,
+            ...envOverrides,
           },
         },
       );
       return JSON.parse(raw) as Record<string, unknown>;
     };
 
-    // 4a. Non-trellis-* roles receive concise generic workspace context with explicit decision=allow
-    // Works both with and without an active task, never forging trellis-implement/trellis-check.
-    for (const builtin of [
-      "self",
-      "research",
-      "browser",
-      "image-generator",
-      "custom-non-trellis",
-    ]) {
+    // 4a. Non-trellis-* workspace roles receive concise generic workspace context with explicit decision=allow
+    // Works both with and without an active task, never forging trellis-implement/trellis-check,
+    // and never letting an ambient TRELLIS_CONTEXT_ID override conversationId.
+    for (const builtin of ["self", "research", "custom-non-trellis"]) {
       const withTaskOut = runPreToolUse(builtin, "Do general work");
       expect(withTaskOut.decision).toBe("allow");
       const withTaskPrompt = (withTaskOut.overwrite as { Prompt: string })
@@ -616,17 +613,22 @@ describe("Antigravity live Python hooks: protocol, role decoupling, and session 
       expect(withTaskPrompt).toContain("<!-- trellis-hook-injected -->");
       expect(withTaskPrompt).toContain("# Trellis Workspace Context");
       expect(withTaskPrompt).toContain(`Subagent role: \`${builtin}\``);
-      expect(withTaskPrompt).toContain(`Active task: \`.trellis/tasks/${taskDirName}\``);
+      expect(withTaskPrompt).toContain(
+        `Active task: \`.trellis/tasks/${taskDirName}\``,
+      );
       expect(withTaskPrompt).toContain("Do general work");
       expect(withTaskPrompt).not.toContain("trellis-implement");
       expect(withTaskPrompt).not.toContain("trellis-check");
       expect(withTaskPrompt).not.toContain("Follow minimal sufficient design.");
 
-      // Without an active task: still injects concise generic context and never borrows another session's task
+      // Without an active task (even with poisoning external TRELLIS_CONTEXT_ID):
+      // still injects concise generic context and never borrows another session's task
       const noTaskOut = runPreToolUse(
         builtin,
         "Do general work",
         "conv-with-no-active-task",
+        "invoke_subagent",
+        { TRELLIS_CONTEXT_ID: `antigravity_${convId}` },
       );
       expect(noTaskOut.decision).toBe("allow");
       const noTaskPrompt = (noTaskOut.overwrite as { Prompt: string }).Prompt;
@@ -638,6 +640,22 @@ describe("Antigravity live Python hooks: protocol, role decoupling, and session 
 
       // Idempotent guard: already-injected generic prompt passes through with decision=allow and no overwrite
       expect(runPreToolUse(builtin, withTaskPrompt)).toEqual({
+        decision: "allow",
+      });
+    }
+
+    // 4a-passthrough. Built-in non-workspace subagents pass through untouched (explicit decision=allow, no overwrite)
+    for (const nonWorkspaceRole of ["browser", "image-generator"]) {
+      expect(runPreToolUse(nonWorkspaceRole, "Open example.com")).toEqual({
+        decision: "allow",
+      });
+      expect(
+        runPreToolUse(
+          nonWorkspaceRole,
+          "Open example.com",
+          "conv-with-no-active-task",
+        ),
+      ).toEqual({
         decision: "allow",
       });
     }
