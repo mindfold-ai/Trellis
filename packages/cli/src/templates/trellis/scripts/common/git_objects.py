@@ -82,6 +82,9 @@ def resolve_subtrees(root: Path, revisions: list[str], prefix: str, *,
                     missing.append(commit[0])
                     continue
                 header = row.split()
+                # A gitlink outside this object database has no size field.
+                if len(header) == 2 and header[1] == b"submodule":
+                    continue
                 if len(header) != 3 or not header[2].isdigit():
                     raise ValueError(f"unreadable Git path: {revision}:{prefix}")
                 if header[1] == b"tree":

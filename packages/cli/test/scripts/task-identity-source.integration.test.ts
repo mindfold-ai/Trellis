@@ -218,6 +218,51 @@ resolve_task_identity(repository_facts(Path.cwd()), 'current', 0)
     expect(later.stderr).toContain("task_id_collision");
   });
 
+  it.skipIf(process.platform === "win32")("aborts before writes when branch enumeration fails", () => {
+    // Fail just the Git child process. Discovery and all other commands use real Git.
+    const wrapper = path.join(repo, "git");
+    fs.writeFileSync(wrapper, `#!/bin/sh
+for arg do
+  if [ "$arg" = for-each-ref ]; then exit 73; fi
+done
+PATH="$ORIGINAL_PATH" exec git "$@"
+`, { mode: 0o755 });
+    const result = spawnSync("python3", [
+      ".trellis/scripts/task.py", "create", "Fresh", "--description", "Failed refs", "--slug", "fresh",
+    ], {
+      cwd: repo, encoding: "utf8",
+      env: { ...process.env, ORIGINAL_PATH: process.env.PATH, PATH: `${repo}:${process.env.PATH}`,
+        TRELLIS_CONTEXT_ID: "failed-refs" },
+    });
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain("for-each-ref");
+    expect(result.stderr).toContain("73");
+    expect(fs.existsSync(path.join(repo, ".trellis/tasks"))).toBe(false);
+    expect(fs.existsSync(path.join(repo, ".git/trellis/sessions"))).toBe(false);
+  });
+
+  it("blocks create before writes when a historical task subtree is lost", () => {
+    const tasks = path.join(repo, ".trellis/tasks");
+    fs.mkdirSync(path.join(tasks, "old"), { recursive: true });
+    fs.writeFileSync(path.join(tasks, "old/task.json"), '{"id":"old"}');
+    git(repo, "add", ".trellis/tasks");
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "history");
+    const oid = execFileSync("git", ["rev-parse", "HEAD:.trellis/tasks"], { cwd: repo, encoding: "utf8" }).trim();
+    fs.rmSync(tasks, { recursive: true });
+    fs.unlinkSync(path.join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2)));
+    const result = task(repo, "create", "Fresh", "--description", "Lost tree", "--slug", "fresh");
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain("rev-list");
+    expect(fs.existsSync(tasks)).toBe(false);
+    expect(fs.existsSync(path.join(repo, ".git/trellis/sessions"))).toBe(false);
+  });
+
+  function foreignGit() {
+    const foreign = path.join(repo, "unrelated");
+    git(repo, "init", "-q", foreign);
+    return { ...process.env, GIT_DIR: path.join(foreign, ".git"), GIT_WORK_TREE: foreign };
+  }
+
   it("checks local and remote-only nested history after an undecodable blob", () => {
     const project = path.join(repo, "nested project");
     const tasks = path.join(project, ".trellis/tasks");
@@ -240,10 +285,11 @@ resolve_task_identity(repository_facts(Path.cwd()), 'current', 0)
     git(repo, "update-ref", "refs/remotes/origin/remote-only", remote);
     fs.rmSync(tasks, { recursive: true });
     commit("empty current project");
+    const env = foreignGit();
     const create = (id: string) => spawnSync("python3", [
       path.join(repo, ".trellis/scripts/task.py"), "create", "Other", "--slug", "other",
       "--description", "Nested history", "--task-id", id, "--no-start",
-    ], { cwd: project, encoding: "utf8" });
+    ], { cwd: project, encoding: "utf8", env });
     for (const [id, locator] of [
       ["LocalOnly", `active/task.json at ${local}`],
       ["STRASSE", `archive/2025-01/b/task.json at ${remote}`],
@@ -253,25 +299,35 @@ resolve_task_identity(repository_facts(Path.cwd()), 'current', 0)
       expect(result.stderr).toContain(`task_id_collision: '${id}': .trellis/tasks/${locator}`);
       expect(fs.existsSync(tasks)).toBe(false);
     }
+    write("current", '{"id":"CurrentOnly"}');
+    commit("clean current project");
     const fresh = create("fresh");
     expect(fresh.status, fresh.stderr).toBe(0);
   });
 
-  it("retains historical gitlink reads and fails on missing referenced objects before creating a Task", () => {
-    fs.writeFileSync(path.join(repo, "seed"), "seed");
-    git(repo, "add", "seed");
-    const commit = () => git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "historical gitlink");
+  it.each([".", "nested project"])("reads historical metadata gitlinks from the correct repository in %s", (prefix) => {
+    const project = path.join(repo, prefix);
+    fs.mkdirSync(path.join(project, ".trellis"), { recursive: true });
+    const env = { ...foreignGit(), TRELLIS_CONTEXT_ID: "historical-link" };
+    const create = () => spawnSync("python3", [
+      path.join(repo, ".trellis/scripts/task.py"), "create", "Fresh", "--description", "Gitlink", "--slug", "fresh",
+    ], { cwd: project, encoding: "utf8", env });
+    const commit = () => git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "historical gitlink");
     commit();
     const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
-    git(repo, "update-index", "--add", "--cacheinfo", `160000,${head},.trellis/tasks/link/task.json`);
+    const locator = path.posix.join(prefix, ".trellis/tasks/link/task.json");
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${"f".repeat(head.length)},${locator}`);
     commit();
-    expect(task(repo, "create", "Present", "--description", "Existing historical commit", "--slug", "present", "--no-start").status).toBe(0);
-    fs.rmSync(path.join(repo, ".trellis/tasks"), { recursive: true });
-    git(repo, "update-index", "--add", "--cacheinfo", `160000,${"f".repeat(40)},.trellis/tasks/link/task.json`);
+    const missing = create();
+    expect(missing.status, missing.stderr).toBe(1);
+    expect(missing.stderr).toContain(locator);
+    expect(fs.existsSync(path.join(project, ".trellis/tasks"))).toBe(false);
+    expect(fs.existsSync(path.join(repo, ".git/trellis/sessions"))).toBe(false);
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${head},${locator}`);
     commit();
-    const missing = task(repo, "create", "Missing", "--description", "Missing historical object", "--slug", "missing", "--no-start");
-    expect(missing.status).toBe(1);
-    expect(fs.existsSync(path.join(repo, ".trellis/tasks"))).toBe(false);
+    const present = create();
+    expect(present.status, present.stderr).toBe(0);
+    expect(metadata(project, taskDir(project, "fresh")).id).toBe("fresh");
   });
 
   it("creates a no-Issue task without branch metadata and archives it in a remote-backed repo", () => {

@@ -57,6 +57,33 @@ function reject(id: string, reason: string, hookEnv: NodeJS.ProcessEnv = {}) {
   expect(result.stderr).toContain(reason);
   expect(fs.existsSync(path.join(main, tasks))).toBe(false);
   expect(fs.existsSync(path.join(main, ".git/trellis/sessions"))).toBe(false);
+  return result.stderr;
+}
+
+// A clean tree and disk can return the same collision. Observe the actual
+// metadata open and how far checkout inspection went, without replacing Git.
+function expectDisk(stage: "direct" | "attributes" | "tree") {
+  fs.writeFileSync(
+    path.join(sandbox, "sitecustomize.py"),
+    `
+import os, sys
+def audit(event, args):
+    if event == "open" and args[0] == os.environ["METADATA"]:
+        print("probe:disk", file=sys.stderr)
+    if event == "subprocess.Popen":
+        for command in ("status", "ls-tree"):
+            if command in args[1]:
+                print("probe:" + command, file=sys.stderr)
+sys.addaudithook(audit)
+`,
+  );
+  const trace = reject("original", "exact TaskId 'original'", {
+    PYTHONPATH: sandbox,
+    METADATA: path.join(sibling, file),
+  });
+  expect(trace).toContain("probe:disk");
+  expect(trace.includes("probe:status")).toBe(stage !== "direct");
+  expect(trace.includes("probe:ls-tree")).toBe(stage === "tree");
 }
 
 describe("create across registered worktrees", () => {
@@ -214,6 +241,72 @@ describe("create across registered worktrees", () => {
     expect(git(sibling, "show", `HEAD:${file}`)).toBe('{"id":"original"}');
     reject("fresh", "task_metadata_invalid:");
   });
+
+  it.each(["ident", "filter=custom"])(
+    "reads clean metadata with %s from disk",
+    (attribute) => {
+      write(".gitattributes", `task.json ${attribute}\n`);
+      write(file, '{"id":"original"}');
+      commit();
+      expectDisk("attributes");
+    },
+  );
+
+  it.each(["Archive", "folded siblings", "gitlink"])(
+    "reads a clean tree containing %s from disk",
+    (kind) => {
+      write(file, '{"id":"original"}');
+      if (kind === "Archive") {
+        write(`${tasks}/Archive/month/old/task.json`, '{"id":"old"}');
+      } else if (kind === "gitlink") {
+        fs.mkdirSync(path.join(sibling, tasks, "link"));
+        const oid = git(sibling, "rev-parse", "HEAD");
+        git(
+          sibling,
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${oid},${tasks}/link`,
+        );
+      } else {
+        // Keep both index entries even on a case-insensitive volume.
+        for (const name of ["note", "NOTE"]) {
+          write(`${tasks}/${name}`, "same");
+          const oid = git(sibling, "hash-object", "-w", `${tasks}/${name}`);
+          git(
+            sibling,
+            "-c",
+            "core.ignoreCase=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `100644,${oid},${tasks}/${name}`,
+          );
+        }
+      }
+      commit();
+      expectDisk("tree");
+    },
+  );
+
+  it("scans an unborn sibling directly on disk", () => {
+    git(sibling, "switch", "-q", "--orphan", "unborn");
+    write(file, '{"id":"original"}');
+    expectDisk("direct");
+  });
+
+  it.skipIf(process.platform === "win32").each([`${project}/.trellis`, tasks])(
+    "scans a linked %s directly on disk",
+    (name) => {
+      const link = path.join(sibling, name);
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      const backing = path.join(sibling, project, "backing");
+      fs.mkdirSync(backing);
+      fs.symlinkSync(backing, link);
+      write(file, '{"id":"original"}');
+      expectDisk("direct");
+    },
+  );
 
   it.skipIf(process.platform === "win32")(
     "checks clean metadata links against the project boundary",

@@ -21,6 +21,47 @@ describe.skipIf(!available)("operation-local Git object reader", () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
+  it("skips external and local gitlink prefixes while resolving trees across batches", () => {
+    const result = spawnSync(python, ["-c", `
+import subprocess
+from pathlib import Path
+from common.git_objects import BATCH_SIZE, resolve_subtrees
+
+prefix = ".trellis/tasks"
+local = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+links = {1: "f" * len(local), 2: local}
+count = BATCH_SIZE // 2 + 1
+# Import distinct commits sharing a tree, with two gitlinks amid normal rows.
+commands = []
+for i in range(count):
+    commands.extend(["commit refs/heads/batch", "committer Fixture <fixture@example.invalid> 1700000000 +0000",
+                     "data 1", "x", "deleteall"])
+    if i in links:
+        commands.append(f"M 160000 {links[i]} {prefix}")
+    else:
+        commands.extend([f"M 100644 inline {prefix}/file", "data 1", "x"])
+    commands.append("")
+subprocess.run(["git", "fast-import", "--quiet"], input="\\n".join(commands).encode("ascii"), check=True)
+heads = subprocess.check_output(["git", "rev-list", "--reverse", "batch"], text=True).splitlines()
+tree = subprocess.check_output(["git", "rev-parse", "batch:" + prefix], text=True).strip()
+assert len(heads) == count
+
+batches = []
+run = subprocess.run
+def record(command, **kwargs):
+    if "--batch-check" in command:
+        requests = kwargs["stdin"]
+        batches.append(len(requests.readlines()))
+        requests.seek(0)
+    return run(command, **kwargs)
+subprocess.run = record
+resolved = resolve_subtrees(Path.cwd(), heads, prefix)
+assert resolved == {head: (tree, head) for i, head in enumerate(heads) if i not in links}
+assert batches == [BATCH_SIZE, 2], batches
+`], { cwd: root, encoding: "utf8", env: { ...process.env, PYTHONPATH: scripts } });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it("peels annotated tags and distinguishes absent paths from missing objects", () => {
     const result = spawnSync(python, ["-c", `
 import subprocess

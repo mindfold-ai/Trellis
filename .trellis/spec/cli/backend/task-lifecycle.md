@@ -302,7 +302,7 @@ workspace. Preserve both only when the archive TaskId matches the basename
 after the existing date-prefix normalization. This admits no active authority
 and does not permit malformed or record-bearing roots to claim the alias.
 
-## Operation-local historical identity observations
+## Operation-local create identity observations
 
 **Scope.** Each standalone `task.py create` refreshes registered workspaces
 and local/remote tips. Share immutable observations only within this invocation.
@@ -323,8 +323,8 @@ files on exit and keep only reduced facts in memory.
 | --- | --- |
 | Non-Git, unborn, dirty, transformed, linked or case-ambiguous workspace | Run disk `require_unique_task_id` per workspace. |
 | Ordinary clean tree, including detached HEAD | Check sorted active then archived directories once. Preserve exact/case-fold diagnostics, active `task_metadata_<reason>` errors and visible names for missing or unreadable archived metadata and missing active metadata. |
-| Branch tree | Independently reserve stringified, case-folded IDs including numbers. Ignore malformed JSON, BOM and invalid UTF-8. Report project-relative path and representative commit. Read gitlinks with `git show`. |
-| Absent or non-tree prefix | Skip expansion after validating the commit and distinguishing missing objects from absent paths. |
+| Branch tree | Independently reserve stringified, case-folded IDs including numbers. Ignore malformed JSON, BOM and invalid UTF-8. Report project-relative path and representative commit. Read metadata gitlinks inside the tree with `git show`. |
+| Absent or non-tree prefix | Skip expansion for absent paths and non-trees, including a two-field `<oid> submodule` at the prefix. Validate the commit and distinguish lost tree objects from absent paths. |
 | Failed Git reads or path violations | Abort before task or session writes. |
 
 **Cases.** Two commits sharing a tree share one expansion. A modified sibling
