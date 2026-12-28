@@ -1,0 +1,3 @@
+# Faster standalone create (#80)
+A new TaskId should incur one expansion per distinct task tree and one read per metadata blob, even across many clean worktrees and local/remote commits. Measure counts and elapsed time on identical real Git fixtures. Time is descriptive.
+Preserve strict current metadata errors, visible-name and folded reservations, permissive historical IDs, path and repository validation, and failure before writes. Cover detached and nested projects, inherited Git variables and special checkouts. Keep CLI, schemas, sessions and other lifecycle commands stable. No external orchestrator changes or release.

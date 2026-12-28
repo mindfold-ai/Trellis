@@ -302,19 +302,37 @@ workspace. Preserve both only when the archive TaskId matches the basename
 after the existing date-prefix normalization. This admits no active authority
 and does not permit malformed or record-bearing roots to claim the alias.
 
-## Operation-local historical identity observations
+## Operation-local create identity observations
 
-Task creation scans live registered workspaces independently from immutable Git
-history. Resolve the current local/remote heads anew for every create operation.
-Historical identity reservation may reuse tree/object observations within that
-operation only, using exact immutable object identities in the actual repository.
-Read each unique metadata object once using bounded Git batches; do not launch
-one content-reader process per historical path. Retain every head/path's identity
-occupation check and useful collision locator, including case-fold collisions.
+**Scope.** Each standalone `task.py create` refreshes registered workspaces
+and local/remote tips. Share immutable observations only within this invocation.
+Reservations confer no lifecycle or migration authority.
 
-This is an identity-only projection, not acceptance of historical records for
-lifecycle operations. Preserve the historical parser's permissive JSON/id behavior
-and the strict current-workspace metadata boundary separately. Failed real reads
-must not become an empty/missing history result. Bodies are streamed or spooled
-and operation-local temporary resources are released on ordinary success/failure;
-no persistent cache or background service is part of this contract.
+**Interfaces.** Capture HEADs in `repository_facts`. Use `is_clean_checkout(root,
+prefix)` per eligible worktree and `resolve_subtrees(root, revisions, prefix)`
+at Git top level with the same literal project-relative tasks prefix.
+
+**Reuse boundary.** Validate workspace paths first. Isolate Git directory,
+worktree, common directory and index variables. Require empty status including
+ignored/untracked files, ordinary index flags, no extra directories and no
+filter, encoding or ident transforms. Expand each tree OID once. Consume each
+metadata blob completely once in bounded, spooled batches, release temporary
+files on exit and keep only reduced facts in memory.
+
+| Input | Required check and signal |
+| --- | --- |
+| Non-Git, unborn, dirty, transformed, linked or case-ambiguous workspace | Run disk `require_unique_task_id` per workspace. |
+| Ordinary clean tree, including detached HEAD | Check sorted active then archived directories once. Preserve exact/case-fold diagnostics, active `task_metadata_<reason>` errors and visible names for missing or unreadable archived metadata and missing active metadata. |
+| Branch tree | Independently reserve stringified, case-folded IDs including numbers. Ignore malformed JSON, BOM and invalid UTF-8. Report project-relative path and representative commit. Read metadata gitlinks inside the tree with `git show`. |
+| Absent or non-tree prefix | Skip expansion for absent paths and non-trees, including a two-field `<oid> submodule` at the prefix. Validate the commit and distinguish lost tree objects from absent paths. |
+| Failed Git reads or path violations | Abort before task or session writes. |
+
+**Cases.** Two commits sharing a tree share one expansion. A modified sibling
+still reserves its disk ID. A lost subtree blocks creation.
+
+**Evidence.** Run the CLI script suites `git-objects`, `task-create-worktrees`
+and `task-identity-source`. The five-worktree fixture asserts two recursive
+expansions, zero disk reservations and 100 blob reads across 20 tips.
+
+**Pitfall.** A commit key repeats tree work. Key observations by object OID
+and keep separate workspace and history verdicts even for identical bytes.

@@ -21,6 +21,89 @@ describe.skipIf(!available)("operation-local Git object reader", () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
+  it("skips external and local gitlink prefixes while resolving trees across batches", () => {
+    const result = spawnSync(python, ["-c", `
+import subprocess
+from pathlib import Path
+from common.git_objects import BATCH_SIZE, resolve_subtrees
+
+prefix = ".trellis/tasks"
+local = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+links = {1: "f" * len(local), 2: local}
+count = BATCH_SIZE // 2 + 1
+# Import distinct commits sharing a tree, with two gitlinks amid normal rows.
+commands = []
+for i in range(count):
+    commands.extend(["commit refs/heads/batch", "committer Fixture <fixture@example.invalid> 1700000000 +0000",
+                     "data 1", "x", "deleteall"])
+    if i in links:
+        commands.append(f"M 160000 {links[i]} {prefix}")
+    else:
+        commands.extend([f"M 100644 inline {prefix}/file", "data 1", "x"])
+    commands.append("")
+subprocess.run(["git", "fast-import", "--quiet"], input="\\n".join(commands).encode("ascii"), check=True)
+heads = subprocess.check_output(["git", "rev-list", "--reverse", "batch"], text=True).splitlines()
+tree = subprocess.check_output(["git", "rev-parse", "batch:" + prefix], text=True).strip()
+assert len(heads) == count
+
+batches = []
+run = subprocess.run
+def record(command, **kwargs):
+    if "--batch-check" in command:
+        requests = kwargs["stdin"]
+        batches.append(len(requests.readlines()))
+        requests.seek(0)
+    return run(command, **kwargs)
+subprocess.run = record
+resolved = resolve_subtrees(Path.cwd(), heads, prefix)
+assert resolved == {head: (tree, head) for i, head in enumerate(heads) if i not in links}
+assert batches == [BATCH_SIZE, 2], batches
+`], { cwd: root, encoding: "utf8", env: { ...process.env, PYTHONPATH: scripts } });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("peels annotated tags and distinguishes absent paths from missing objects", () => {
+    const result = spawnSync(python, ["-c", `
+import subprocess
+from pathlib import Path
+from common.git_objects import resolve_subtrees
+root = Path.cwd()
+def git(*args):
+    return subprocess.check_output(["git", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+        "-c", "tag.gpgsign=false", *args], text=True).strip()
+prefix = "nested [project]/scope\\nline"
+directory = Path(prefix)
+directory.mkdir(parents=True)
+(directory / "file").write_text("payload")
+git("add", ".")
+git("commit", "-qm", "add scope")
+git("commit", "--allow-empty", "-qm", "same tree")
+git("tag", "-a", "snapshot", "-m", "snapshot")
+tag = git("rev-parse", "snapshot")
+head = git("rev-parse", "HEAD")
+tree = git("rev-parse", "HEAD:" + prefix)
+assert resolve_subtrees(root, [tag, "HEAD~~", head], prefix) == {
+    tag: (tree, head), head: (tree, head)}
+assert not resolve_subtrees(root, [head], "empty")
+try:
+    resolve_subtrees(root, ["0" * len(head)], prefix)
+except ValueError:
+    pass
+else:
+    raise AssertionError("missing commit treated as absent path")
+for oid in (tree, git("rev-parse", "HEAD:nested [project]")):
+    (root / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    try:
+        resolve_subtrees(root, [head], prefix)
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("missing tree treated as absent path")
+`], { cwd: root, encoding: "utf8", env: { ...process.env, PYTHONPATH: scripts } });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it("reads exact NUL paths and unique blobs with bounded reads, closing temporary files on success and ordinary parse failure", () => {
     const result = spawnSync(python, ["-c", `
 import hashlib,json,sys
@@ -64,3 +147,12 @@ print('ok')
     expect(result.stdout.trim()).toBe("ok");
   });
 });
+
+it.skipIf(!available)("expands each task tree once across worktrees and refs, reading each metadata blob once", () => {
+  const result = spawnSync(python, [path.join(__dirname, "fixtures/create_counts.py"), scripts], {
+    encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  const counts = JSON.parse(result.stdout.trim().split("\n").pop() ?? "");
+  expect(counts).toMatchObject({ trees: 2, disk: 0, blobs: 100 });
+}, 30_000);

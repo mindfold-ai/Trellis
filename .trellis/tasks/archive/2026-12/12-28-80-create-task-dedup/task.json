@@ -1,0 +1,29 @@
+{
+  "id": "80-create-task-dedup",
+  "name": "80-create-task-dedup",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 80,
+    "disposition": "exact_source"
+  },
+  "title": "Optimize create TaskId checks across worktrees and branches",
+  "description": "Reuse clean task trees and blob observations within create",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-28",
+  "completedAt": "2026-12-28",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

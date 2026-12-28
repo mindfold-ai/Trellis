@@ -45,6 +45,61 @@ def selected_path_commands(args: list[str], paths: list[str]) -> list[list[str]]
     return commands
 
 
+def resolve_subtrees(root: Path, revisions: list[str], prefix: str, *,
+                     env: dict[str, str] | None = None) -> dict[str, tuple[str, str]]:
+    """Map each revision containing a tree at prefix to (tree OID, peeled commit)."""
+    unique = list(dict.fromkeys(revisions))
+    result: dict[str, tuple[str, str]] = {}
+    git = ["git", "-C", str(root)]
+    # Use NUL input for multiline project paths, keeping the older Git command
+    # for ordinary names. With -z a missing response still echoes the raw path.
+    separator = "\0" if "\n" in prefix else "\n"
+    command = git + ["cat-file", "--batch-check"]
+    if separator == "\0":
+        command.append("-z")
+    for offset in range(0, len(unique), BATCH_SIZE // 2):
+        batch = unique[offset:offset + BATCH_SIZE // 2]
+        with tempfile.TemporaryFile() as requests, tempfile.TemporaryFile() as output:
+            for revision in batch:
+                if "\n" in revision:
+                    raise ValueError("newline in Git batch query")
+                requests.write(f"{revision}^{{commit}}{separator}{revision}:{prefix}{separator}".encode(
+                    "utf-8", errors="surrogateescape"))
+            requests.seek(0)
+            subprocess.run(command, stdin=requests, stdout=output,
+                           stderr=subprocess.PIPE, check=True, timeout=20, env=env)
+            output.seek(0)
+            missing: list[bytes] = []
+            for revision in batch:
+                commit = output.readline().split()
+                if len(commit) != 3 or commit[1] != b"commit" or not commit[2].isdigit():
+                    raise ValueError(f"unreadable Git commit: {revision}")
+                row = output.readline()
+                absent = f"{revision}:{prefix} missing\n".encode("utf-8", errors="surrogateescape")
+                if separator == "\0" and absent.startswith(row):
+                    row += output.read(len(absent) - len(row))
+                if row == absent:
+                    missing.append(commit[0])
+                    continue
+                header = row.split()
+                # A gitlink outside this object database has no size field.
+                if len(header) == 2 and header[1] == b"submodule":
+                    continue
+                if len(header) != 3 or not header[2].isdigit():
+                    raise ValueError(f"unreadable Git path: {revision}:{prefix}")
+                if header[1] == b"tree":
+                    result[revision] = (header[0].decode("ascii"), commit[0].decode("ascii"))
+            if missing:
+                # cat-file also reports "missing" for a lost ancestor/tree object.
+                # Traverse just these tips, including unchanged paths (--sparse),
+                # so a broken object fails while a genuinely absent path passes.
+                subprocess.run(git + ["--literal-pathspecs", "rev-list", "--objects", "--no-walk",
+                                      "--sparse", "--full-history", "--stdin", "--", prefix],
+                               input=b"\n".join(missing) + b"\n", stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, check=True, timeout=20, env=env)
+    return result
+
+
 def read_tree(root: Path, revision: str, scope: str | None = None,
               *, paths: list[str] | None = None,
               env: dict[str, str] | None = None) -> dict[str, TreeEntry]:
