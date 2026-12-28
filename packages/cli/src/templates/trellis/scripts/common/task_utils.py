@@ -22,12 +22,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .io import JSON_READ_MISSING, read_json_checked, read_task_id_reservation
+from .io import (
+    JSON_READ_EMPTY, JSON_READ_INVALID, JSON_READ_INVALID_TASK_ID, JSON_READ_MISSING,
+    JSON_READ_NOT_OBJECT, JSON_READ_UNDECODABLE, read_json_checked, read_task_id_reservation,
+)
 from .paths import FILE_TASK_JSON, get_repo_root, get_tasks_dir
 from .path_boundary import ProjectPathError, require_project_path
 
 if TYPE_CHECKING:
     import subprocess
+
+    from .git_objects import TreeEntry
 
 
 # =============================================================================
@@ -202,7 +207,6 @@ def task_id_collisions(
     exclude: Path | None = None,
 ) -> list[str]:
     """Return exact/case-fold collisions relevant to one requested TaskId."""
-    folded = requested.casefold()
     excluded = exclude.resolve() if exclude is not None else None
     predecessor = _formal_predecessor_for_relocation(exclude, requested, repo_root)
     conflicts: list[str] = []
@@ -212,16 +216,23 @@ def task_id_collisions(
         task_json = directory / FILE_TASK_JSON
         require_project_path(task_json, repo_root)
         task_id, reason = read_task_id_reservation(task_json)
-        if task_id is None:
-            if "archive" not in directory.relative_to(tasks_dir).parts and reason != JSON_READ_MISSING:
-                raise TaskIdentityError(f"task_metadata_{reason}: {task_json}")
-            if any(value.casefold() == folded for value in _visible_identity_candidates(directory.name)):
-                conflicts.append(f"{directory}: unreadable task.json ({reason})")
-            continue
-        if task_id.casefold() == folded:
-            kind = "exact" if task_id == requested else "case-fold"
-            conflicts.append(f"{directory}: {kind} TaskId {task_id!r}")
+        _check_reservation(requested, tasks_dir, directory, task_id, reason, conflicts)
     return conflicts
+
+
+def _check_reservation(
+    requested: str, tasks_dir: Path, directory: Path,
+    task_id: str | None, reason: str | None, conflicts: list[str],
+) -> None:
+    folded = requested.casefold()
+    if task_id is None:
+        if "archive" not in directory.relative_to(tasks_dir).parts and reason != JSON_READ_MISSING:
+            raise TaskIdentityError(f"task_metadata_{reason}: {directory / FILE_TASK_JSON}")
+        if any(value.casefold() == folded for value in _visible_identity_candidates(directory.name)):
+            conflicts.append(f"{directory}: unreadable task.json ({reason})")
+    elif task_id.casefold() == folded:
+        kind = "exact" if task_id == requested else "case-fold"
+        conflicts.append(f"{directory}: {kind} TaskId {task_id!r}")
 
 
 def require_unique_task_id(
@@ -234,9 +245,70 @@ def require_unique_task_id(
     conflicts = task_id_collisions(
         requested, tasks_dir, repo_root, exclude=exclude
     )
+    _raise_collisions(requested, conflicts)
+
+
+def _raise_collisions(requested: str, conflicts: list[str]) -> None:
     if conflicts:
         detail = "; ".join(conflicts)
         raise TaskIdentityError(f"task_id_collision: {requested!r}: {detail}")
+
+
+@dataclass(frozen=True)
+class TaskReservation:
+    """Keep only the current reservation and the less restrictive historical ID."""
+    task_id: str | None
+    reason: str | None
+    historical_id: str | None = None
+
+
+def task_blob_reservation(payload: bytes) -> TaskReservation:
+    """Mirror read_task_id_reservation, also retaining legacy stringified IDs."""
+    try:
+        # json.loads(bytes) would accept a BOM that read_text(encoding="utf-8") rejects.
+        data = json.loads(payload.decode("utf-8"))
+    except UnicodeDecodeError:
+        return TaskReservation(None, JSON_READ_UNDECODABLE)
+    except json.JSONDecodeError:
+        return TaskReservation(None, JSON_READ_INVALID)
+    if not isinstance(data, dict):
+        return TaskReservation(None, JSON_READ_NOT_OBJECT)
+    if not data:
+        return TaskReservation(None, JSON_READ_EMPTY)
+    task_id = data.get("id", "")
+    if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
+        return TaskReservation(None, JSON_READ_INVALID_TASK_ID, str(task_id).casefold())
+    return TaskReservation(task_id, None, task_id.casefold())
+
+
+def check_task_tree(
+    requested: str, tasks_dir: Path, entries: dict[str, TreeEntry], reservations: dict[str, TaskReservation],
+) -> bool:
+    """Check ordinary tree directories in disk order, or request a filesystem scan."""
+    directories: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+    for path, entry in entries.items():
+        folded = path.casefold()
+        name = path.rsplit("/", 1)[-1]
+        if (entry.mode in {"120000", "160000"} or folded in seen
+                or (folded == "archive" and path != "archive")
+                or (name.casefold() == FILE_TASK_JSON and (name != FILE_TASK_JSON or entry.kind != "blob"))):
+            return False
+        seen.add(folded)
+        if entry.kind == "tree":
+            parts = tuple(path.split("/"))
+            if len(parts) == (3 if parts[0] == "archive" else 1):
+                directories.append(parts)
+
+    conflicts: list[str] = []
+    for parts in sorted(directories, key=lambda parts: (len(parts), parts)):
+        metadata = entries.get("/".join((*parts, FILE_TASK_JSON)))
+        reservation = reservations[metadata.oid] if metadata else TaskReservation(None, JSON_READ_MISSING)
+        _check_reservation(requested, tasks_dir, tasks_dir.joinpath(*parts),
+                           reservation.task_id, reservation.reason, conflicts)
+    _raise_collisions(requested, conflicts)
+    return True
+
 
 def find_task_by_name(task_name: str, tasks_dir: Path, repo_root: Path | None = None) -> Path | None:
     """Find task directory by name (exact or suffix match).

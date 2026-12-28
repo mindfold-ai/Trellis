@@ -21,6 +21,48 @@ describe.skipIf(!available)("operation-local Git object reader", () => {
   });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
+  it("peels annotated tags and distinguishes absent paths from missing objects", () => {
+    const result = spawnSync(python, ["-c", `
+import subprocess
+from pathlib import Path
+from common.git_objects import resolve_subtrees
+root = Path.cwd()
+def git(*args):
+    return subprocess.check_output(["git", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+        "-c", "tag.gpgsign=false", *args], text=True).strip()
+prefix = "nested [project]/scope\\nline"
+directory = Path(prefix)
+directory.mkdir(parents=True)
+(directory / "file").write_text("payload")
+git("add", ".")
+git("commit", "-qm", "add scope")
+git("commit", "--allow-empty", "-qm", "same tree")
+git("tag", "-a", "snapshot", "-m", "snapshot")
+tag = git("rev-parse", "snapshot")
+head = git("rev-parse", "HEAD")
+tree = git("rev-parse", "HEAD:" + prefix)
+assert resolve_subtrees(root, [tag, "HEAD~~", head], prefix) == {
+    tag: (tree, head), head: (tree, head)}
+assert not resolve_subtrees(root, [head], "empty")
+try:
+    resolve_subtrees(root, ["0" * len(head)], prefix)
+except ValueError:
+    pass
+else:
+    raise AssertionError("missing commit treated as absent path")
+for oid in (tree, git("rev-parse", "HEAD:nested [project]")):
+    (root / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    try:
+        resolve_subtrees(root, [head], prefix)
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        raise AssertionError("missing tree treated as absent path")
+`], { cwd: root, encoding: "utf8", env: { ...process.env, PYTHONPATH: scripts } });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it("reads exact NUL paths and unique blobs with bounded reads, closing temporary files on success and ordinary parse failure", () => {
     const result = spawnSync(python, ["-c", `
 import hashlib,json,sys
@@ -64,3 +106,12 @@ print('ok')
     expect(result.stdout.trim()).toBe("ok");
   });
 });
+
+it.skipIf(!available)("expands each task tree once across worktrees and refs, reading each metadata blob once", () => {
+  const result = spawnSync(python, [path.join(__dirname, "fixtures/create_counts.py"), scripts], {
+    encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  const counts = JSON.parse(result.stdout.trim().split("\n").pop() ?? "");
+  expect(counts).toMatchObject({ trees: 2, disk: 0, blobs: 100 });
+}, 30_000);

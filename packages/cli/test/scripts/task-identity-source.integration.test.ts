@@ -218,6 +218,45 @@ resolve_task_identity(repository_facts(Path.cwd()), 'current', 0)
     expect(later.stderr).toContain("task_id_collision");
   });
 
+  it("checks local and remote-only nested history after an undecodable blob", () => {
+    const project = path.join(repo, "nested project");
+    const tasks = path.join(project, ".trellis/tasks");
+    const write = (directory: string, data: string | Buffer) => {
+      fs.mkdirSync(path.join(tasks, directory), { recursive: true });
+      fs.writeFileSync(path.join(tasks, directory, "task.json"), data);
+    };
+    const commit = (message: string) => {
+      git(repo, "add", "nested project");
+      git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", message);
+      return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    };
+    write("active", '{"id":"LocalOnly"}');
+    const local = commit("local only");
+    git(repo, "branch", "local-only");
+    fs.rmSync(tasks, { recursive: true });
+    write("a", Buffer.from([0xff, 0xfe]));
+    write("archive/2025-01/b", '{"id":"Straße"}');
+    const remote = commit("remote only");
+    git(repo, "update-ref", "refs/remotes/origin/remote-only", remote);
+    fs.rmSync(tasks, { recursive: true });
+    commit("empty current project");
+    const create = (id: string) => spawnSync("python3", [
+      path.join(repo, ".trellis/scripts/task.py"), "create", "Other", "--slug", "other",
+      "--description", "Nested history", "--task-id", id, "--no-start",
+    ], { cwd: project, encoding: "utf8" });
+    for (const [id, locator] of [
+      ["LocalOnly", `active/task.json at ${local}`],
+      ["STRASSE", `archive/2025-01/b/task.json at ${remote}`],
+    ] as const) {
+      const result = create(id);
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`task_id_collision: '${id}': .trellis/tasks/${locator}`);
+      expect(fs.existsSync(tasks)).toBe(false);
+    }
+    const fresh = create("fresh");
+    expect(fresh.status, fresh.stderr).toBe(0);
+  });
+
   it("retains historical gitlink reads and fails on missing referenced objects before creating a Task", () => {
     fs.writeFileSync(path.join(repo, "seed"), "seed");
     git(repo, "add", "seed");

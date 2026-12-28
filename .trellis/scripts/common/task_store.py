@@ -44,7 +44,7 @@ from .git import (
     stderr_indicates_index_lock,
 )
 from .path_boundary import require_project_path
-from .git_objects import read_blob_facts, read_tree
+from .git_objects import TreeEntry, read_blob_facts, read_tree, resolve_subtrees
 from .io import describe_json_read_failure, read_json_checked, write_json, write_text_atomic
 from .log import Colors, colored
 from .paths import (
@@ -61,15 +61,20 @@ from .safe_commit import (
     safe_archive_paths_to_add,
     safe_git_add,
 )
-from .session_storage import SessionBindingError, repository_facts, workspace_roots
+from .session_storage import (
+    SessionBindingError, git_environment, is_clean_checkout, repository_facts, workspace_roots,
+)
 from .task_utils import (
     TASK_ID_PATTERN,
     archive_destination_for,
     archive_task_complete,
+    check_task_tree,
     find_task_by_name,
     is_within_tasks_dir,
     require_unique_task_id,
+    task_blob_reservation,
     task_identity_from_data,
+    TaskReservation,
     TaskIdentityError,
     resolve_task_dir,
     run_task_hooks,
@@ -353,6 +358,94 @@ def _default_prd_content(title: str, description: str | None = None, *, delivery
 # Command: create
 # =============================================================================
 
+_TASK_METADATA = re.compile(r"(?:archive/.+/)?[^/]+/task\.json", re.DOTALL)
+
+
+def _blob_reservation(stream: BinaryIO, size: int) -> TaskReservation:
+    return task_blob_reservation(stream.read(size))
+
+
+def _require_available_task_id(requested: str, repo_root: Path) -> None:
+    """Share immutable observations between strict workspaces and permissive history."""
+    facts = repository_facts(repo_root)
+    if facts.common_dir is None:
+        require_unique_task_id(requested, get_tasks_dir(repo_root), repo_root)
+        return
+
+    root = facts.git_root
+    assert root is not None
+    prefix = get_tasks_dir(facts.invocation_root).relative_to(root).as_posix()
+    workspaces: dict[Path, str | None] = {}
+    for workspace in workspace_roots(facts):
+        tasks = get_tasks_dir(workspace)
+        require_project_path(tasks, workspace)
+        if not tasks.exists() and not tasks.is_symlink():
+            continue
+        top = facts._workspace_identities[workspace][0]
+        head = facts._worktree_heads.get(top)
+        if (not head or tasks.parent.is_symlink() or tasks.is_symlink()
+                or tasks.relative_to(top).as_posix() != prefix or not is_clean_checkout(top, prefix)):
+            head = None
+        workspaces[workspace] = head
+
+    env = git_environment()
+    refs = subprocess.run(
+        ["git", "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"],
+        cwd=root, env=env, capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    revisions = refs + [head for head in workspaces.values() if head]
+    trees = resolve_subtrees(root, revisions, prefix, env=env)
+    history: dict[str, str] = {}
+    for ref in refs:
+        if ref in trees:
+            tree, commit = trees[ref]
+            history.setdefault(tree, commit)
+
+    reservations: dict[str, TaskReservation] = {}
+    shared: dict[str, dict[str, TreeEntry]] = {}
+
+    def read_metadata(entries: dict[str, TreeEntry]) -> dict[str, TreeEntry]:
+        metadata = {path: entry for path, entry in entries.items()
+                    if entry.kind != "tree" and _TASK_METADATA.fullmatch(path)}
+        missing = [entry.oid for entry in metadata.values()
+                   if entry.kind == "blob" and entry.oid not in reservations]
+        if missing:
+            reservations.update(read_blob_facts(root, missing, _blob_reservation, env=env))
+        return metadata
+
+    # Keep workspace order for errors. Only ordinary trees can share a strict verdict.
+    checked: dict[str, bool] = {}
+    for workspace, head in workspaces.items():
+        tasks = get_tasks_dir(workspace)
+        if head and head in trees:
+            tree = trees[head][0]
+            if tree not in checked:
+                entries = read_tree(root, tree, env=env)
+                metadata = read_metadata(entries)
+                if tree in history:
+                    shared[tree] = metadata
+                checked[tree] = check_task_tree(requested, tasks, entries, reservations)
+            if checked[tree]:
+                continue
+        require_unique_task_id(requested, tasks, workspace)
+
+    folded = requested.casefold()
+    for tree, commit in history.items():
+        metadata = shared[tree] if tree in shared else read_metadata(read_tree(root, tree, env=env))
+        for path, entry in metadata.items():
+            if entry.kind == "blob":
+                reserved_id = reservations[entry.oid].historical_id
+            else:
+                # Gitlinks require an actual object read, even for a missing target.
+                payload = subprocess.run(
+                    ["git", "show", f"{commit}:{prefix}/{path}"], cwd=root,
+                    env=env, capture_output=True, check=True,
+                ).stdout
+                reserved_id = task_blob_reservation(payload).historical_id
+            if reserved_id == folded:
+                raise TaskIdentityError(f"task_id_collision: {requested!r}: .trellis/tasks/{path} at {commit}")
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     """Create a new task."""
     repo_root = get_repo_root()
@@ -516,41 +609,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        for workspace in workspace_roots(repository_facts(repo_root)):
-            require_unique_task_id(task_id, get_tasks_dir(workspace), workspace)
-        refs_result = subprocess.run(
-            ["git", "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"],
-            cwd=repo_root, capture_output=True, text=True, check=False,
-        )
-        def identity(payload: str) -> str | None:
-            try:
-                existing = json.loads(payload)
-            except json.JSONDecodeError:
-                return None
-            return str(existing.get("id", "")).casefold() if isinstance(existing, dict) else None
-
-        def blob_identity(stream: BinaryIO, size: int) -> str | None:
-            # Decode as text before JSON parsing: a UTF-8 BOM was historically
-            # rejected/ignored, whereas json.loads(bytes) would accept it.
-            return identity(stream.read(size).decode("utf-8"))
-
-        identities: dict[str, str | None] = {}
-        for head in set(refs_result.stdout.splitlines() if refs_result.returncode == 0 else []):
-            metadata = {path: entry for path, entry in read_tree(repo_root, head, ".trellis/tasks").items()
-                        if entry.kind != "tree" and re.fullmatch(r"\.trellis/tasks/(?:archive/.+/)?[^/]+/task\.json", path)}
-            identities.update(read_blob_facts(repo_root, [entry.oid for entry in metadata.values()
-                                                        if entry.kind == "blob" and entry.oid not in identities], blob_identity))
-            for path, entry in metadata.items():
-                if entry.kind == "blob":
-                    reserved_id = identities[entry.oid]
-                else:
-                    # Historical gitlinks used git show's actual-object read;
-                    # a missing target must remain an error, not empty history.
-                    payload = subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo_root,
-                                             capture_output=True, text=True, check=True).stdout
-                    reserved_id = identity(payload)
-                if reserved_id == task_id.casefold():
-                    raise TaskIdentityError(f"task_id_collision: {task_id!r}: {path} at {head}")
+        _require_available_task_id(task_id, repo_root)
     except (TaskIdentityError, SessionBindingError) as exc:
         print(colored(f"Error: {exc}", Colors.RED), file=sys.stderr)
         return 1

@@ -35,6 +35,9 @@ class RepositoryFacts:
     _worktree_branches: dict[Path, str] = field(
         default_factory=dict, compare=False, repr=False,
     )
+    _worktree_heads: dict[Path, str] = field(
+        default_factory=dict, compare=False, repr=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -53,16 +56,23 @@ class ResolvedTask:
     task_path: Path
 
 
-def _git(root: Path, *args: str) -> str:
+def git_environment() -> dict[str, str]:
+    """Isolate repository queries from the caller's hook and index context."""
     env = {k: v for k, v in os.environ.items() if k not in {
         "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        # Caller pathspec defaults can disable literal and attribute magic.
+        "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
     }}
     env["LC_ALL"] = "C"
+    return env
+
+
+def _git(root: Path, *args: str) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", str(root), *args], capture_output=True,
             text=True, encoding="utf-8", errors="surrogateescape",
-            timeout=10, env=env,
+            timeout=10, env=git_environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SessionBindingError(f"git_discovery_failed: {root}: {exc}") from exc
@@ -71,6 +81,21 @@ def _git(root: Path, *args: str) -> str:
             f"git_discovery_failed: {root}: {result.stderr.strip()}"
         )
     return result.stdout
+
+
+def is_clean_checkout(root: Path, prefix: str) -> bool:
+    """Check a literal worktree-relative scope before using committed bytes."""
+    scope = f":(literal){prefix}"
+    if _git(root, "--no-optional-locks", "status", "--porcelain=v1", "--no-renames",
+            "--untracked-files=all", "--ignored", "--", scope):
+        return False
+    # Status can hide empty directories and index flags like assume-unchanged.
+    rows = _git(root, "ls-files", "-vz", "--cached", "--others", "--directory", "--", scope)
+    if any(row and not row.startswith("H ") for row in rows.split("\0")):
+        return False
+    # Exclude only paths without any checkout-time transformation attributes.
+    ordinary = f":(exclude,literal,attr:!filter !working-tree-encoding !ident){prefix}"
+    return not _git(root, "ls-files", "-z", "--", scope, ordinary)
 
 
 def _workspace_identity(root: Path) -> tuple[Path, Path]:
@@ -97,6 +122,7 @@ def repository_facts(root: Path) -> RepositoryFacts:
     output = _git(root, "worktree", "list", "--porcelain", "-z")
     registered: list[Path] = []
     branches: dict[Path, str] = {}
+    heads: dict[Path, str] = {}
     # With -z each field is NUL-terminated and an empty field ends a record.
     # A stale registration can retain .trellis after its Git entry disappears.
     # Only Git's explicit prunable marker plus an absent .git permits skipping
@@ -116,11 +142,15 @@ def repository_facts(root: Path) -> RepositoryFacts:
         for value in fields[1:]:
             if value.startswith("branch refs/heads/"):
                 branches[worktree] = value[len("branch refs/heads/"):]
+            elif value.startswith("HEAD "):
+                head = value[len("HEAD "):]
+                if head.strip("0"):  # All zeroes denote an unborn branch.
+                    heads[worktree] = head
     worktrees = tuple(dict.fromkeys(registered))
     if git_root not in worktrees:
         raise SessionBindingError(f"unregistered_workspace: {root}")
     facts = RepositoryFacts(root, common, worktrees, git_root,
-                            {root: (git_root, common)}, branches)
+                            {root: (git_root, common)}, branches, heads)
     validate_workspace(root, facts)
     return facts
 
