@@ -1,0 +1,29 @@
+{
+  "id": "80-create-review",
+  "name": "80-create-review",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 80,
+    "disposition": "reference_only"
+  },
+  "title": "Cover create identity review boundaries",
+  "description": "PR 81 follow-up for gitlink prefixes, failed Git reads and checkout fallback evidence",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-28",
+  "completedAt": "2026-12-28",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
