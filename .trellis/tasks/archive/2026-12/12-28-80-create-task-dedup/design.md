@@ -1,0 +1,4 @@
+# One create invocation
+session_storage retains registered HEADs during discovery. Prove ordinary checkouts via isolated status, index flags/other directories and attributes under the Git-relative project prefix. Validate paths first. Use disk for non-Git, unborn, dirty, transformed or ambiguous trees.
+git_objects batches commit peeling and subtree lookup with spooled requests. Distinguish absent prefixes from failed reads. task_store expands each tree once, consumes complete blobs once and shares reduced facts. Apply task_utils strict directory rules once per safe workspace tree in active then archive order. Independently check each branch tree with loose stringified IDs and git show for gitlinks. Keep representative branch and project-relative diagnostics.
+No cache outside the invocation, locks, retries, opt-outs or timing gates. Revert scripts and tests together without data migration.
