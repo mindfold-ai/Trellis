@@ -20,12 +20,12 @@ from typing import Any
 from .io import read_json as _io_read_json
 from .path_boundary import ProjectPathError, require_project_path
 from .session_storage import (
-    SessionBindingError, SessionRecord, read_record, record_exists, records, remove_records,
+    RepositoryFacts, SessionBindingError, SessionRecord, _bound_task_workspace, read_record, record_exists, records, remove_records,
     repository_facts, resolve_task_identity, session_path, sessions_directory,
     task_location, unsupported_checkout_session_paths, validate_workspace,
     write_record,
 )
-from .task_utils import TaskIdentityError, read_task_identity
+from .task_utils import TaskIdentity, TaskIdentityError, read_task_identity
 
 DIR_WORKFLOW = ".trellis"
 DIR_TASKS = "tasks"
@@ -735,6 +735,25 @@ def set_active_task(
         raise SessionBindingError(
             f"ambiguous_task_identity: explicit target cannot be selected: {resolved}"
         )
+    return _persist_selection(context_key, facts, workspace, canonical, resolved, identity)
+
+
+def _select_created_task(
+    task_ref: str, context_key: str, facts: RepositoryFacts,
+) -> ActiveTask:
+    """Create already checked uniqueness. Validate the new record and its binding locally."""
+    workspace = facts.invocation_root
+    canonical, resolved = task_location(task_ref, workspace)
+    identity = read_task_identity(resolved / "task.json", workspace)
+    _bound_task_workspace(facts, identity.task_id, identity.lifecycle_generation, (workspace,))
+    return _persist_selection(context_key, facts, workspace, canonical, resolved, identity)
+
+
+def _persist_selection(
+    context_key: str, facts: RepositoryFacts, workspace: Path, canonical: str,
+    resolved: Path, identity: TaskIdentity,
+) -> ActiveTask:
+    repo_root = facts.invocation_root
     _require_selected_runtime(resolved, workspace)
     context_path = session_path(repo_root, context_key, facts)
     context = {

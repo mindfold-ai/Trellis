@@ -21,6 +21,10 @@ from .task_utils import TASK_ID_PATTERN, TaskIdentityError, lifecycle_generation
 class SessionBindingError(ValueError):
     """A binding cannot safely supply task authority."""
 
+    def __init__(self, message: str, *, workspace: Path | None = None):
+        super().__init__(message)
+        self.workspace = workspace
+
 
 @dataclass(frozen=True)
 class RepositoryFacts:
@@ -81,21 +85,6 @@ def _git(root: Path, *args: str) -> str:
             f"git_discovery_failed: {root}: {result.stderr.strip()}"
         )
     return result.stdout
-
-
-def is_clean_checkout(root: Path, prefix: str) -> bool:
-    """Check a literal worktree-relative scope before using committed bytes."""
-    scope = f":(literal){prefix}"
-    if _git(root, "--no-optional-locks", "status", "--porcelain=v1", "--no-renames",
-            "--untracked-files=all", "--ignored", "--", scope):
-        return False
-    # Status can hide empty directories and index flags like assume-unchanged.
-    rows = _git(root, "ls-files", "-vz", "--cached", "--others", "--directory", "--", scope)
-    if any(row and not row.startswith("H ") for row in rows.split("\0")):
-        return False
-    # Exclude only paths without any checkout-time transformation attributes.
-    ordinary = f":(exclude,literal,attr:!filter !working-tree-encoding !ident){prefix}"
-    return not _git(root, "ls-files", "-z", "--", scope, ordinary)
 
 
 def _workspace_identity(root: Path) -> tuple[Path, Path]:
@@ -169,8 +158,7 @@ def validate_workspace(root: Path, facts: RepositoryFacts) -> Path:
         top, common = identity
         if top not in facts.worktrees:
             raise SessionBindingError(f"unregistered_workspace: {root}")
-        containing = [p for p in facts.worktrees if p == root or p in root.parents]
-        if not containing or max(containing, key=lambda p: len(p.parts)) != top:
+        if root != top and next((p for p in (root, *root.parents) if p in facts.worktrees), None) != top:
             raise SessionBindingError(f"unregistered_workspace: {root}")
         if common != facts.common_dir:
             raise SessionBindingError(f"common_dir_mismatch: {root}")
@@ -183,7 +171,29 @@ def validate_workspace(root: Path, facts: RepositoryFacts) -> Path:
     return root
 
 
-def workspace_roots(facts: RepositoryFacts) -> tuple[Path, ...]:
+def _ordinary_registration(worktree: Path, facts: RepositoryFacts) -> bool:
+    """Match both sides of a standard linked checkout to Git's live inventory."""
+    common = facts.common_dir
+    assert common is not None
+    marker = worktree / ".git"
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    line = marker.read_bytes().rstrip(b"\r\n")
+    if not line.startswith(b"gitdir: "):
+        return False
+    admin = Path(os.fsdecode(line[8:]))
+    if (admin.parent != common / "worktrees" or admin.resolve() != admin
+            or not admin.is_dir() or os.path.lexists(admin / "config.worktree")
+            or any((admin / name).is_symlink() for name in ("HEAD", "commondir", "gitdir"))):
+        return False
+    branch = facts._worktree_branches.get(worktree)
+    head = f"ref: refs/heads/{branch}" if branch else facts._worktree_heads.get(worktree)
+    return (head is not None and (admin / "HEAD").read_bytes().rstrip(b"\r\n") == os.fsencode(head)
+            and (admin / "commondir").read_bytes().rstrip(b"\r\n") == b"../.."
+            and (admin / "gitdir").read_bytes().rstrip(b"\r\n") == os.fsencode(marker))
+
+
+def workspace_roots(facts: RepositoryFacts, *, use_registrations: bool = False) -> tuple[Path, ...]:
     """Return live Trellis roots at the caller's repository-relative suffix."""
     if facts.common_dir is None or facts.git_root is None:
         return (validate_workspace(facts.invocation_root, facts),)
@@ -191,9 +201,20 @@ def workspace_roots(facts: RepositoryFacts) -> tuple[Path, ...]:
     roots: set[Path] = set()
     for worktree in facts.worktrees:
         candidate = worktree / suffix
-        require_project_path(candidate / ".trellis", candidate)
-        if (candidate / ".trellis").is_dir():
-            roots.add(validate_workspace(candidate, facts))
+        try:
+            require_project_path(candidate / ".trellis", candidate)
+            if (candidate / ".trellis").is_dir():
+                # For creation a standard registration already supplies the top
+                # and common directory. Ask Git about nested or unusual layouts.
+                if (use_registrations and candidate == worktree
+                        and candidate not in facts._workspace_identities
+                        and _ordinary_registration(worktree, facts)):
+                    facts._workspace_identities[candidate] = (worktree, facts.common_dir)
+                roots.add(validate_workspace(candidate, facts))
+        except (SessionBindingError, ProjectPathError, OSError, RuntimeError) as exc:
+            if not use_registrations:
+                raise
+            raise SessionBindingError(str(exc), workspace=candidate) from exc
     return tuple(sorted(roots))
 
 

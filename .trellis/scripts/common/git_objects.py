@@ -1,11 +1,14 @@
 """Operation-local immutable tree snapshots and bounded, spooled blob reads."""
 from __future__ import annotations
 
+import io
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Callable, Protocol, TypeVar
+from typing import IO, BinaryIO, Callable, Iterator, Protocol, TypeVar
 
 
 @dataclass(frozen=True)
@@ -59,16 +62,15 @@ def resolve_subtrees(root: Path, revisions: list[str], prefix: str, *,
         command.append("-z")
     for offset in range(0, len(unique), BATCH_SIZE // 2):
         batch = unique[offset:offset + BATCH_SIZE // 2]
-        with tempfile.TemporaryFile() as requests, tempfile.TemporaryFile() as output:
+        with io.BytesIO() as requests:
             for revision in batch:
                 if "\n" in revision:
                     raise ValueError("newline in Git batch query")
                 requests.write(f"{revision}^{{commit}}{separator}{revision}:{prefix}{separator}".encode(
                     "utf-8", errors="surrogateescape"))
-            requests.seek(0)
-            subprocess.run(command, stdin=requests, stdout=output,
-                           stderr=subprocess.PIPE, check=True, timeout=20, env=env)
-            output.seek(0)
+            result_rows = subprocess.run(command, input=requests.getvalue(), capture_output=True,
+                                         check=True, timeout=20, env=env)
+            output = io.BytesIO(result_rows.stdout)
             missing: list[bytes] = []
             for revision in batch:
                 commit = output.readline().split()
@@ -135,23 +137,77 @@ def read_tree(root: Path, revision: str, scope: str | None = None,
     return entries
 
 
+@contextmanager
+def _blob_pipes(command: list[str], env: dict[str, str] | None) -> Iterator[tuple[IO[bytes], IO[bytes]]]:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env) as process:
+        assert process.stdin is not None and process.stdout is not None
+        assert process.stderr is not None
+        # Git may fill stderr before answering a request on stdout.
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            errors = reader.submit(process.stderr.read)
+            try:
+                yield process.stdin, process.stdout
+            finally:
+                try:
+                    with suppress(BrokenPipeError):
+                        process.stdin.close()
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired as exc:
+                    process.kill()
+                    process.wait()
+                    exc.stderr = errors.result()
+                    raise
+                if process.returncode:
+                    raise subprocess.CalledProcessError(process.returncode, command, stderr=errors.result())
+
+
+def _stream_blobs(root: Path, batch: list[str], observe: Callable[[BinaryIO, int], Fact],
+                  env: dict[str, str] | None) -> dict[str, Fact]:
+    """Stream one small metadata blob at a time without temporary files."""
+    facts = {}
+    command = ["git", "-C", str(root), "cat-file", "--batch"]
+    with _blob_pipes(command, env) as (requests, output):
+        for oid in batch:
+            requests.write((oid + "\n").encode("ascii"))
+            requests.flush()
+            header = output.readline(256).split()
+            if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"] or not header[2].isdigit():
+                raise ValueError(f"unreadable Git blob: {oid}")
+            size = int(header[2])
+            body = output.read(size)
+            if len(body) != size or output.read(1) != b"\n":
+                raise ValueError(f"invalid Git blob body: {oid}")
+            with io.BytesIO(body) as stream:
+                facts[oid] = observe(stream, size)
+                if stream.tell() != size:
+                    raise ValueError(f"incomplete Git blob read: {oid}")
+    return facts
+
+
 def read_blob_facts(root: Path, oids: list[str], observe: Callable[[BinaryIO, int], Fact],
                     *, batch_size: int = BATCH_SIZE, exact_commit: str | None = None,
-                    env: dict[str, str] | None = None) -> dict[str, Fact]:
+                    env: dict[str, str] | None = None, stream_only: bool = False) -> dict[str, Fact]:
     """Read each unique blob once; observers retain reduced facts, not bodies.
 
+    stream_only=True is for small metadata blobs, one body at a time without disk writes.
     Regular temporary request/output files avoid duplex-pipe deadlocks. Each
     observer consumes exactly one body using bounded reads; batches and files
     close even when Git or an observer fails. Optional exact_commit validates
     the first returned full OID/type using metadata only; this control request
     counts toward batch_size and produces no content fact or body transport.
     """
+    if stream_only and exact_commit is not None:
+        raise ValueError("stream_only accepts blob queries only")
     unique = list(dict.fromkeys(oids))
     if exact_commit is not None:
         unique.insert(0, exact_commit)
     facts = {}
     for offset in range(0, len(unique), batch_size):
         batch = unique[offset:offset + batch_size]
+        if stream_only:
+            facts.update(_stream_blobs(root, batch, observe, env))
+            continue
         with tempfile.TemporaryFile() as requests, tempfile.TemporaryFile() as output:
             commit_control_batch = exact_commit is not None and offset == 0
             lines = (["info " + batch[0]] + ["contents " + oid for oid in batch[1:]]

@@ -20,12 +20,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
+import os
 import sys
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import Iterator
 
 from .config import (
     get_codex_dispatch_mode,
@@ -43,8 +45,7 @@ from .git import (
     run_git_retry_index_lock,
     stderr_indicates_index_lock,
 )
-from .path_boundary import require_project_path
-from .git_objects import TreeEntry, read_blob_facts, read_tree, resolve_subtrees
+from .path_boundary import ProjectPathError, require_project_path
 from .io import describe_json_read_failure, read_json_checked, write_json, write_text_atomic
 from .log import Colors, colored
 from .paths import (
@@ -61,20 +62,19 @@ from .safe_commit import (
     safe_archive_paths_to_add,
     safe_git_add,
 )
-from .session_storage import (
-    SessionBindingError, git_environment, is_clean_checkout, repository_facts, workspace_roots,
+from .session_storage import RepositoryFacts, SessionBindingError
+from .task_preflight import (
+    TaskCreationError, TaskPreflight, preflight_task_creation, require_creation_target,
+    _target_name, strip_blank, target_workspace_facts,
 )
 from .task_utils import (
     TASK_ID_PATTERN,
     archive_destination_for,
     archive_task_complete,
-    check_task_tree,
     find_task_by_name,
     is_within_tasks_dir,
     require_unique_task_id,
-    task_blob_reservation,
     task_identity_from_data,
-    TaskReservation,
     TaskIdentityError,
     resolve_task_dir,
     run_task_hooks,
@@ -85,32 +85,6 @@ from .task_utils import (
 # Helper Functions
 # =============================================================================
 
-# Characters stripped before deciding whether a title / description is empty.
-# This is deliberately the *union* of Python's str.strip() default set and
-# ECMAScript's String.trim() set, because the two disagree: Python strips
-# U+0085 (NEL) and U+001C-U+001F, which JS keeps; JS strips U+FEFF (BOM),
-# which Python keeps. Stripping the union means anything create accepts is
-# still non-empty after either side trims it, so a record cannot pass here and
-# then be refused as empty by a JS pre-archive validator.
-BLANK_CHARS = (
-    "\t\n\v\f\r"                              # U+0009-U+000D
-    "\x1c\x1d\x1e\x1f"                        # U+001C-U+001F separators (Python only)
-    " "                                       # U+0020 space
-    "\x85"                                    # U+0085 next line (Python only)
-    "\xa0"                                    # U+00A0 no-break space
-    "\u1680"                                  # ogham space mark
-    "\u2000\u2001\u2002\u2003\u2004\u2005"    # en/em quad, en/em/three/four-per-em
-    "\u2006\u2007\u2008\u2009\u200a"          # six-per-em .. hair space
-    "\u2028\u2029"                            # line / paragraph separator
-    "\u202f\u205f\u3000"                      # narrow nbsp, math space, ideographic space
-    "\ufeff"                                  # zero-width no-break space / BOM (JS only)
-)
-
-def strip_blank(value: str | None) -> str:
-    """Return ``value`` with :data:`BLANK_CHARS` trimmed from both ends."""
-    return (value or "").strip(BLANK_CHARS)
-
-
 def _slugify(title: str) -> str:
     """Convert title to slug (only works with ASCII)."""
     result = title.lower()
@@ -120,7 +94,7 @@ def _slugify(title: str) -> str:
     return result
 
 
-def ensure_tasks_dir(repo_root: Path) -> Path:
+def ensure_tasks_dir(repo_root: Path, *, announce: bool = True) -> Path:
     """Ensure tasks directory exists."""
     tasks_dir = get_tasks_dir(repo_root)
     archive_dir = tasks_dir / "archive"
@@ -128,7 +102,8 @@ def ensure_tasks_dir(repo_root: Path) -> Path:
 
     if not tasks_dir.exists():
         tasks_dir.mkdir(parents=True)
-        print(colored(f"Created tasks directory: {tasks_dir}", Colors.GREEN), file=sys.stderr)
+        if announce:
+            print(colored(f"Created tasks directory: {tasks_dir}", Colors.GREEN), file=sys.stderr)
 
     if not archive_dir.exists():
         archive_dir.mkdir(parents=True)
@@ -289,16 +264,9 @@ def _parse_meta_pairs(pairs: list[str] | None) -> dict[str, str] | None:
     return meta
 
 
-def _parse_create_source(raw: str | None) -> dict | None:
+def _create_source(source: object) -> dict:
     """Validate the source that will be written with the new task.json."""
-    if raw is None:
-        return {"kind": "no_issue"}
-    try:
-        source = json.loads(raw)
-    except json.JSONDecodeError:
-        print("Error: --source-json must be valid JSON", file=sys.stderr)
-        return None
-    if source == {"kind": "no_issue"}:
+    if isinstance(source, dict) and source == {"kind": "no_issue"}:
         return source
     if (
         isinstance(source, dict)
@@ -312,12 +280,10 @@ def _parse_create_source(raw: str | None) -> dict | None:
         and source["disposition"] in ("exact_source", "reference_only")
     ):
         return source
-    print(
-        "Error: --source-json must be no_issue or an issue with repo_ref, "
+    raise TaskCreationError(
+        "invalid_argument", "--source-json must be no_issue or an issue with repo_ref, "
         "positive number, and exact_source or reference_only disposition",
-        file=sys.stderr,
     )
-    return None
 
 
 def _default_prd_content(title: str, description: str | None = None, *, delivery_workflow: bool = False) -> str:
@@ -358,99 +324,9 @@ def _default_prd_content(title: str, description: str | None = None, *, delivery
 # Command: create
 # =============================================================================
 
-_TASK_METADATA = re.compile(r"(?:archive/.+/)?[^/]+/task\.json", re.DOTALL)
-
-
-def _blob_reservation(stream: BinaryIO, size: int) -> TaskReservation:
-    return task_blob_reservation(stream.read(size))
-
-
-def _require_available_task_id(requested: str, repo_root: Path) -> None:
-    """Share immutable observations between strict workspaces and permissive history."""
-    facts = repository_facts(repo_root)
-    if facts.common_dir is None:
-        require_unique_task_id(requested, get_tasks_dir(repo_root), repo_root)
-        return
-
-    root = facts.git_root
-    assert root is not None
-    prefix = get_tasks_dir(facts.invocation_root).relative_to(root).as_posix()
-    workspaces: dict[Path, str | None] = {}
-    for workspace in workspace_roots(facts):
-        tasks = get_tasks_dir(workspace)
-        require_project_path(tasks, workspace)
-        if not tasks.exists() and not tasks.is_symlink():
-            continue
-        top = facts._workspace_identities[workspace][0]
-        head = facts._worktree_heads.get(top)
-        if (not head or tasks.parent.is_symlink() or tasks.is_symlink()
-                or tasks.relative_to(top).as_posix() != prefix or not is_clean_checkout(top, prefix)):
-            head = None
-        workspaces[workspace] = head
-
-    env = git_environment()
-    refs = subprocess.run(
-        ["git", "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"],
-        cwd=root, env=env, capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    revisions = refs + [head for head in workspaces.values() if head]
-    trees = resolve_subtrees(root, revisions, prefix, env=env)
-    history: dict[str, str] = {}
-    for ref in refs:
-        if ref in trees:
-            tree, commit = trees[ref]
-            history.setdefault(tree, commit)
-
-    reservations: dict[str, TaskReservation] = {}
-    shared: dict[str, dict[str, TreeEntry]] = {}
-
-    def read_metadata(entries: dict[str, TreeEntry]) -> dict[str, TreeEntry]:
-        metadata = {path: entry for path, entry in entries.items()
-                    if entry.kind != "tree" and _TASK_METADATA.fullmatch(path)}
-        missing = [entry.oid for entry in metadata.values()
-                   if entry.kind == "blob" and entry.oid not in reservations]
-        if missing:
-            reservations.update(read_blob_facts(root, missing, _blob_reservation, env=env))
-        return metadata
-
-    # Keep workspace order for errors. Only ordinary trees can share a strict verdict.
-    checked: dict[str, bool] = {}
-    for workspace, head in workspaces.items():
-        tasks = get_tasks_dir(workspace)
-        if head and head in trees:
-            tree = trees[head][0]
-            if tree not in checked:
-                entries = read_tree(root, tree, env=env)
-                metadata = read_metadata(entries)
-                if tree in history:
-                    shared[tree] = metadata
-                checked[tree] = check_task_tree(requested, tasks, entries, reservations)
-            if checked[tree]:
-                continue
-        require_unique_task_id(requested, tasks, workspace)
-
-    folded = requested.casefold()
-    for tree, commit in history.items():
-        metadata = shared[tree] if tree in shared else read_metadata(read_tree(root, tree, env=env))
-        for path, entry in metadata.items():
-            if entry.kind == "blob":
-                reserved_id = reservations[entry.oid].historical_id
-            else:
-                # Gitlinks require an actual object read, even for a missing target.
-                payload = subprocess.run(
-                    ["git", "show", f"{commit}:{prefix}/{path}"], cwd=root,
-                    env=env, capture_output=True, check=True,
-                ).stdout
-                reserved_id = task_blob_reservation(payload).historical_id
-            if reserved_id == folded:
-                raise TaskIdentityError(f"task_id_collision: {requested!r}: .trellis/tasks/{path} at {commit}")
-
-
-def cmd_create(args: argparse.Namespace) -> int:
-    """Create a new task."""
-    repo_root = get_repo_root()
-
-    selected_schema = getattr(args, "schema_version", None)
+def _delivery_schema(repo_root: Path, selected_schema: str | None) -> bool:
+    if selected_schema not in (None, "2.0", "legacy"):
+        raise TaskCreationError("invalid_argument", "Expected schema_version legacy or 2.0")
     workflow = repo_root / DIR_WORKFLOW / "workflow.md"
     require_project_path(workflow, repo_root)
     declared_v2 = False
@@ -463,15 +339,115 @@ def cmd_create(args: argparse.Namespace) -> int:
             declared_v2 = True
     except RuntimeContractError as exc:
         if exc.code != "missing_runtime_contract":
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
+            raise TaskCreationError(
+                exc.code, str(exc), source="workspace", workspace=repo_root,
+                path=workflow.relative_to(repo_root).as_posix(),
+            ) from exc
     if selected_schema == "2.0" and not declared_v2:
-        print("Error: missing_runtime_contract: schema 2.0 requires a matching installed declaration", file=sys.stderr)
-        return 1
+        raise TaskCreationError("missing_runtime_contract", "missing_runtime_contract: schema 2.0 requires a matching installed declaration")
     if selected_schema == "legacy" and declared_v2:
-        print("Error: incompatible_task_schema: installed Delivery workflow requires schema 2.0", file=sys.stderr)
+        raise TaskCreationError("incompatible_task_schema", "incompatible_task_schema: installed Delivery workflow requires schema 2.0")
+    return declared_v2
+
+
+def _valid_date_prefix(value: str) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{2}-[0-9]{2}", value):
+        return False
+    try:
+        datetime(2000, int(value[:2]), int(value[3:]))
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_slug(slug: str) -> bool:
+    return (isinstance(slug, str) and bool(slug) and slug == strip_blank(slug)
+            and not any(part in slug for part in ("/", "\\", "..", "\x00")))
+
+
+class _TaskCreation:
+    """An in-process, single-use writer owned by task_creation."""
+
+    def __init__(self) -> None:
+        self._checked: TaskPreflight | None = None
+        self._owner = (os.getpid(), threading.get_ident())
+
+    def __reduce__(self):
+        raise TypeError("Task creation is bound to its synchronous context")
+
+    def create(
+        self, target_checkout: Path, *, title: str, description: str, slug: str,
+        task_id: str, source: dict | None = None, base_branch: str | None = None,
+        schema_version: str | None = None, date_prefix: str | None = None,
+        scope: str | None = None, no_start: bool = False,
+    ) -> Path:
+        """Consume this attempt and return the absolute directory of the created task."""
+        checked, self._checked = self._checked, None
+        if checked is None or self._owner != (os.getpid(), threading.get_ident()):
+            raise TaskCreationError("creation_inactive", "Task creation context is inactive")
+        if (not isinstance(title, str) or not strip_blank(title)
+                or not isinstance(description, str) or not strip_blank(description)
+                or not _valid_slug(slug)
+                or (base_branch is not None and (not isinstance(base_branch, str) or not strip_blank(base_branch)))
+                or not isinstance(no_start, bool)
+                or (scope is not None and not isinstance(scope, str))):
+            raise TaskCreationError("invalid_argument", "Invalid task creation arguments")
+        if date_prefix is None:
+            date_prefix = generate_task_date_prefix()
+        if not _valid_date_prefix(date_prefix):
+            raise TaskCreationError("invalid_argument", "Expected a valid MM-DD date_prefix")
+        dir_name = f"{date_prefix}-{slug}"
+        if task_id != checked.task_id or dir_name != checked.dir_name:
+            raise TaskCreationError("creation_mismatch", "Task identity or directory differs from preflight")
+        source = _create_source({"kind": "no_issue"} if source is None else source)
+        facts = require_creation_target(checked, target_checkout)
+        root = facts.invocation_root
+        try:
+            is_v2 = _delivery_schema(root, schema_version)
+        except ProjectPathError as exc:
+            raise TaskCreationError(
+                "unsafe_path", str(exc), source="workspace", workspace=root, path=".trellis/workflow.md",
+            ) from exc
+        try:
+            return _write_task(
+                root, task_id, dir_name, title=title, description=strip_blank(description), slug=slug,
+                source=source, explicit_base_branch=base_branch, is_v2=is_v2,
+                scope=scope, no_start=no_start, package=resolve_package(repo_root=root),
+                common_dir=facts.common_dir, session_facts=facts,
+            )
+        except (ProjectPathError, OSError) as exc:
+            raise TaskCreationError(
+                "write_failed", str(exc), source="workspace", workspace=root,
+                path=f"{DIR_WORKFLOW}/{DIR_TASKS}/{dir_name}",
+            ) from exc
+
+
+@contextmanager
+def task_creation(
+    repo_root: Path, task_id: str, *, dir_name: str | None = None, task_ref: str | None = None,
+) -> Iterator[_TaskCreation]:
+    """Preflight on entry. The caller owns checkout allocation and rollback."""
+    name = _target_name(dir_name, task_ref)
+    if name is None:
+        raise TaskCreationError("invalid_argument", "Specify dir_name or task_ref for task creation")
+    if not _valid_date_prefix(name[:5]) or name[5:6] != "-" or not _valid_slug(name[6:]):
+        raise TaskCreationError("invalid_task_ref", f"Expected MM-DD-<slug>: {name!r}")
+    writer = _TaskCreation()
+    writer._checked = preflight_task_creation(repo_root, task_id, dir_name=name)
+    try:
+        yield writer
+    finally:
+        writer._checked = None
+
+
+def cmd_create(args: argparse.Namespace) -> int:
+    """Adapt CLI options and keep the original checkout-local slug diagnostics."""
+    repo_root = get_repo_root()
+    try:
+        is_v2 = _delivery_schema(repo_root, getattr(args, "schema_version", None))
+    except TaskCreationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
-    is_v2 = declared_v2
 
     # Title and description are checked first, before ensure_tasks_dir and any
     # other write, so a rejected create leaves the tree untouched. Both are
@@ -496,8 +472,14 @@ def cmd_create(args: argparse.Namespace) -> int:
         )
         return 1
 
-    source = _parse_create_source(getattr(args, "source_json", None))
-    if source is None:
+    try:
+        raw = getattr(args, "source_json", None)
+        source = _create_source(json.loads(raw) if raw is not None else {"kind": "no_issue"})
+    except json.JSONDecodeError:
+        print("Error: --source-json must be valid JSON", file=sys.stderr)
+        return 1
+    except TaskCreationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     # Validate --meta (CLI source: fail-fast, before any directory is created)
@@ -601,7 +583,6 @@ def cmd_create(args: argparse.Namespace) -> int:
         print(colored(f"Error: {source} must match [A-Za-z0-9][A-Za-z0-9._-]*", Colors.RED), file=sys.stderr)
         return 1
     task_dir = tasks_dir / dir_name
-    task_json_path = task_dir / FILE_TASK_JSON
     for filename in (FILE_TASK_JSON, "prd.md", "implement.jsonl", "check.jsonl"):
         require_project_path(task_dir / filename, repo_root)
     if task_dir.exists() and getattr(args, "force", False):
@@ -609,7 +590,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        _require_available_task_id(task_id, repo_root)
+        checked = preflight_task_creation(repo_root, task_id)
     except (TaskIdentityError, SessionBindingError) as exc:
         print(colored(f"Error: {exc}", Colors.RED), file=sys.stderr)
         return 1
@@ -630,7 +611,38 @@ def cmd_create(args: argparse.Namespace) -> int:
         print(f"Existing task at: {_repo_relative_path(task_dir, repo_root)}", file=sys.stderr)
         print("Use a different --slug to create a new task.", file=sys.stderr)
         return 1
-    ensure_tasks_dir(repo_root)
+    try:
+        _write_task(
+            repo_root, task_id, dir_name, title=args.title, description=description, slug=slug,
+            source=source, explicit_base_branch=getattr(args, "base_branch", None), is_v2=is_v2,
+            scope=None, no_start=getattr(args, "no_start", False), package=package,
+            priority=args.priority, meta=meta, parent_dir=parent_dir, parent_data=parent_data,
+            common_dir=checked.common_dir, announce=True,
+        )
+    except TaskCreationError:
+        # The CLI reports precise write and parent-link recovery steps at the failure site.
+        return 1
+    return 0
+
+
+def _creation_write_error(repo_root: Path, path: Path) -> TaskCreationError:
+    return TaskCreationError(
+        "write_failed", f"Failed to write {path}", source="workspace",
+        workspace=repo_root, path=_repo_relative_path(path, repo_root),
+    )
+
+
+def _write_task(
+    repo_root: Path, task_id: str, dir_name: str, *, title: str, description: str, slug: str,
+    source: dict, explicit_base_branch: str | None, is_v2: bool, scope: str | None,
+    no_start: bool, package: str | None, priority: str = "P2",
+    meta: dict | None = None, parent_dir: Path | None = None, parent_data: dict | None = None,
+    common_dir: Path | None, session_facts: RepositoryFacts | None = None, announce: bool = False,
+) -> Path:
+    """Native file, session and hook effects shared by the CLI and scoped writer."""
+    task_dir = get_tasks_dir(repo_root) / dir_name
+    task_json_path = task_dir / FILE_TASK_JSON
+    ensure_tasks_dir(repo_root, announce=announce)
     task_dir.mkdir(parents=True)
 
     today = datetime.now().strftime("%Y-%m-%d")
@@ -641,9 +653,6 @@ def cmd_create(args: argparse.Namespace) -> int:
     # back to the checked-out branch when the default can't be resolved
     # (no remote configured, offline, etc.) — the pre-existing behavior.
     # --base-branch lets the caller override both when neither is correct.
-    _, branch_out, _ = run_git(["branch", "--show-current"], cwd=repo_root)
-    current_branch = branch_out.strip() or "main"
-    explicit_base_branch: str | None = getattr(args, "base_branch", None)
     if explicit_base_branch:
         base_branch = explicit_base_branch
     else:
@@ -651,7 +660,8 @@ def cmd_create(args: argparse.Namespace) -> int:
         if resolved_base_branch:
             base_branch = resolved_base_branch
         else:
-            base_branch = current_branch
+            _, branch_out, _ = run_git(["branch", "--show-current"], cwd=repo_root)
+            base_branch = branch_out.strip() or "main"
             print(
                 colored(
                     f"warning: could not resolve the repository's default branch "
@@ -667,13 +677,13 @@ def cmd_create(args: argparse.Namespace) -> int:
         "name": slug,
         "lifecycle_generation": 0,
         "source": source,
-        "title": args.title,
+        "title": title,
         "description": description,
         "status": "planning",
         "dev_type": None,
-        "scope": None,
+        "scope": scope,
         "package": package,
-        "priority": args.priority,
+        "priority": priority,
         "createdAt": today,
         "completedAt": None,
         "base_branch": base_branch,
@@ -684,7 +694,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         "parent": None,
         "relatedFiles": [],
         "notes": "",
-        "meta": meta,
+        "meta": meta or {},
     }
     if is_v2:
         for field_name in ("status", "completedAt", "commit", "pr_url"):
@@ -695,8 +705,9 @@ def cmd_create(args: argparse.Namespace) -> int:
     # lifecycle command refuses it. Fail here rather than printing "Created
     # task" and emitting the path for script chaining.
     if not write_json(task_json_path, task_data):
-        _report_write_failure(task_json_path)
-        print(colored(f"No task was created: {dir_name}", Colors.RED), file=sys.stderr)
+        if announce:
+            _report_write_failure(task_json_path)
+            print(colored(f"No task was created: {dir_name}", Colors.RED), file=sys.stderr)
         try:
             task_dir.rmdir()
         except OSError:
@@ -704,12 +715,12 @@ def cmd_create(args: argparse.Namespace) -> int:
                 f"Leftover empty directory: {_repo_relative_path(task_dir, repo_root)}",
                 file=sys.stderr,
             )
-        return 1
+        raise _creation_write_error(repo_root, task_json_path)
 
     prd_path = task_dir / "prd.md"
     if not prd_path.exists():
         prd_path.write_text(
-            _default_prd_content(args.title, description, delivery_workflow=is_v2),
+            _default_prd_content(title, description, delivery_workflow=is_v2),
             encoding="utf-8",
         )
 
@@ -746,7 +757,7 @@ def cmd_create(args: argparse.Namespace) -> int:
                     f"{parent_dir.name} {dir_name}",
                     file=sys.stderr,
                 )
-                return 1
+                raise _creation_write_error(repo_root, parent_json_path)
 
         # Set parent in child's task.json
         task_data["parent"] = parent_dir.name
@@ -757,68 +768,56 @@ def cmd_create(args: argparse.Namespace) -> int:
                 f"but the new task does not record its parent.",
                 file=sys.stderr,
             )
-            return 1
+            raise _creation_write_error(repo_root, task_json_path)
 
         print(colored(f"Linked as child of: {parent_dir.name}", Colors.GREEN), file=sys.stderr)
 
-    # Bind Task selection only; schema-2 selection never starts execution or
-    # creates a Delivery. Best-effort: degrade if no session identity (CLI run
-    # outside an AI session) — the task is still created, the user can run
-    # task.py start later. Pointer is session-scoped so this never affects
-    # other AI sessions.
-    session_action = "selection" if is_v2 else "activation"
-    if getattr(args, "no_start", False):
+    action = "selection" if is_v2 else "activation"
+    if not no_start:
+        _select_new_task(repo_root, common_dir, task_dir, session_facts, action, announce)
+    elif announce:
         print(
-            colored(
-                f"Skipped session {session_action} (--no-start); run task.py start when ready.",
-                Colors.YELLOW,
-            ),
+            colored(f"Skipped session {action} (--no-start); run task.py start when ready.", Colors.YELLOW),
             file=sys.stderr,
         )
-    else:
-        try:
-            from .active_task import resolve_context_key, set_active_task
-        except Exception as exc:
-            print(
-                colored(f"Warning: session {session_action} unavailable (import failed: {exc})", Colors.YELLOW),
-                file=sys.stderr,
-            )
-        else:
-            try:
-                context_key = resolve_context_key()
-            except Exception as exc:
-                print(
-                    colored(f"Warning: session {session_action} failed (context resolution: {exc})", Colors.YELLOW),
-                    file=sys.stderr,
-                )
-            else:
-                # No session identity is the normal CLI-outside-an-AI-session
-                # case (see comment above) — stay silent, not a failure.
-                if context_key:
-                    try:
-                        rel_dir = task_dir.relative_to(repo_root).as_posix()
-                    except ValueError:
-                        rel_dir = str(task_dir)
-                    try:
-                        active = set_active_task(rel_dir, repo_root)
-                    except Exception as exc:
-                        print(
-                            colored(f"Warning: session {session_action} failed (pointer persistence: {exc})", Colors.YELLOW),
-                            file=sys.stderr,
-                        )
-                    else:
-                        if active:
-                            print(
-                                colored(f"{'Selected' if is_v2 else 'Activated'} task for this session: {active.task_path}", Colors.GREEN),
-                                file=sys.stderr,
-                            )
-                            print(f"Source: {active.source}", file=sys.stderr)
-                        else:
-                            print(
-                                colored(f"Warning: session {session_action} failed (no pointer returned)", Colors.YELLOW),
-                                file=sys.stderr,
-                            )
 
+    if announce:
+        _print_created(dir_name, is_v2, created_jsonl)
+    run_task_hooks("after_create", task_json_path, repo_root)
+    return task_dir
+
+
+def _select_new_task(
+    root: Path, common_dir: Path | None, task_dir: Path, facts: RepositoryFacts | None,
+    action: str, announce: bool,
+) -> None:
+    """Best-effort binding never creates a Delivery or starts execution."""
+    try:
+        from .active_task import _select_created_task, resolve_context_key
+    except ImportError as exc:
+        print(colored(f"Warning: session {action} unavailable (import failed: {exc})", Colors.YELLOW), file=sys.stderr)
+        return
+    try:
+        key = resolve_context_key()
+    except Exception as exc:
+        print(colored(f"Warning: session {action} failed (context resolution: {exc})", Colors.YELLOW), file=sys.stderr)
+        return
+    if not key:
+        return
+    try:
+        active = _select_created_task(
+            task_dir.relative_to(root).as_posix(), key, facts or target_workspace_facts(root, common_dir),
+        )
+    except Exception as exc:
+        print(colored(f"Warning: session {action} failed (pointer persistence: {exc})", Colors.YELLOW), file=sys.stderr)
+        return
+    if announce:
+        verb = "Selected" if action == "selection" else "Activated"
+        print(colored(f"{verb} task for this session: {active.task_path}", Colors.GREEN), file=sys.stderr)
+        print(f"Source: {active.source}", file=sys.stderr)
+
+
+def _print_created(dir_name: str, is_v2: bool, created_jsonl: bool) -> None:
     print(colored(f"Created task: {dir_name}", Colors.GREEN), file=sys.stderr)
     print("", file=sys.stderr)
     print(colored("Next steps:", Colors.BLUE), file=sys.stderr)
@@ -851,9 +850,6 @@ def cmd_create(args: argparse.Namespace) -> int:
 
     # Output relative path for script chaining
     print(f"{DIR_WORKFLOW}/{DIR_TASKS}/{dir_name}")
-
-    run_task_hooks("after_create", task_json_path, repo_root)
-    return 0
 
 
 # =============================================================================

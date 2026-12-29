@@ -57,6 +57,9 @@ export const commonPathBoundary = readTemplate(
 export const commonContinuationContract = readTemplate(
   "scripts/common/continuation_contract.py",
 );
+export const commonTaskPreflight = readTemplate(
+  "scripts/common/task_preflight.py",
+);
 export const commonTaskStore = readTemplate("scripts/common/task_store.py");
 export const commonSessionContext = readTemplate(
   "scripts/common/session_context.py",
@@ -139,6 +142,7 @@ export function getAllScripts(): Map<string, string> {
   scripts.set("common/task_context.py", commonTaskContext);
   scripts.set("common/path_boundary.py", commonPathBoundary);
   scripts.set("common/continuation_contract.py", commonContinuationContract);
+  scripts.set("common/task_preflight.py", commonTaskPreflight);
   scripts.set("common/task_store.py", commonTaskStore);
   scripts.set("common/session_context.py", commonSessionContext);
   scripts.set("common/packages_context.py", commonPackagesContext);

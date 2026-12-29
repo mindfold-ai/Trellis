@@ -50,9 +50,7 @@ batches = []
 run = subprocess.run
 def record(command, **kwargs):
     if "--batch-check" in command:
-        requests = kwargs["stdin"]
-        batches.append(len(requests.readlines()))
-        requests.seek(0)
+        batches.append(len(kwargs["input"].splitlines()))
     return run(command, **kwargs)
 subprocess.run = record
 resolved = resolve_subtrees(Path.cwd(), heads, prefix)
@@ -104,6 +102,56 @@ for oid in (tree, git("rev-parse", "HEAD:nested [project]")):
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it("reaps streaming readers and preserves Git and observer failures without spooling", () => {
+    const result = spawnSync(python, ["-c", `
+import subprocess
+from pathlib import Path
+from unittest import TestCase, mock
+from common.git_objects import read_blob_facts
+root = Path.cwd()
+head, oid = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD:empty"], text=True).splitlines()
+check = TestCase()
+def consume(stream, size):
+    return stream.read(size)
+def reject(stream, size):
+    raise LookupError("observer stopped")
+
+with mock.patch("tempfile.TemporaryFile", side_effect=AssertionError("temporary write")):
+    with check.assertRaises(ValueError):
+        read_blob_facts(root, ["0" * len(oid)], consume, stream_only=True)
+    with check.assertRaises(LookupError):
+        read_blob_facts(root, [oid], reject, stream_only=True)
+    with check.assertRaises(ValueError):
+        read_blob_facts(root, [oid], consume, stream_only=True, exact_commit=head)
+    absent = root / "absent"
+    expected = subprocess.run(["git", "-C", str(absent), "cat-file", "--batch"], capture_output=True)
+    with check.assertRaises(subprocess.CalledProcessError) as failure:
+        read_blob_facts(absent, [oid], consume, stream_only=True)
+    assert expected.stderr and failure.exception.stderr == expected.stderr
+
+# Exercise the timeout path without a wall-clock assertion or a sleeping child.
+children = []
+class TimeoutOnShutdown(subprocess.Popen):
+    def wait(self, timeout=None):
+        if timeout is not None:
+            children.append(self)
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return super().wait()
+    def kill(self):
+        self.killed = True
+        super().kill()
+
+with mock.patch("subprocess.Popen", TimeoutOnShutdown):
+    with check.assertRaises(subprocess.TimeoutExpired) as failure:
+        read_blob_facts(root, [oid], consume, stream_only=True)
+    assert failure.exception.timeout == 20
+    child, = children
+    assert child.killed and child.returncode is not None
+    assert child.stdin.closed and child.stdout.closed and child.stderr.closed
+`], { cwd: root, encoding: "utf8", env: { ...process.env, PYTHONPATH: scripts } });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it("reads exact NUL paths and unique blobs with bounded reads, closing temporary files on success and ordinary parse failure", () => {
     const result = spawnSync(python, ["-c", `
 import hashlib,json,sys
@@ -126,6 +174,10 @@ oids=[tree['with\\nnewline'].oid,tree['empty'].oid]
 facts=git_objects.read_blob_facts(root,oids+oids,consume)
 assert len(facts)==2 and sorted(calls)==[0,2*1024*1024]
 assert all(file.closed for file in files)
+before=len(files)
+calls.clear()
+assert git_objects.read_blob_facts(root,oids+oids,consume,stream_only=True)==facts
+assert sorted(calls)==[0,2*1024*1024] and len(files)==before
 git_objects.verify_blob_objects(root,oids+oids)
 assert all(file.closed for file in files)
 def invalid_json(stream,size): return json.loads(stream.read(size).decode('utf-8'))
@@ -154,5 +206,5 @@ it.skipIf(!available)("expands each task tree once across worktrees and refs, re
   });
   expect(result.status, result.stderr).toBe(0);
   const counts = JSON.parse(result.stdout.trim().split("\n").pop() ?? "");
-  expect(counts).toMatchObject({ trees: 2, disk: 0, blobs: 100 });
+  expect(counts).toMatchObject({ trees: 2, disk: 500, blobs: 100, probes: 0 });
 }, 30_000);
