@@ -115,8 +115,7 @@ const PLATFORM_HOOK_CONFIGS = [
     platform: "codex",
     path: "codex/hooks.json",
     schema: "nested",
-    // Codex has no SessionStart hook — only UserPromptSubmit.
-    sessionStartEvent: null,
+    sessionStartEvent: "SessionStart",
     sessionStartTimeoutField: "timeout",
     userPromptEvent: "UserPromptSubmit",
     userPromptTimeoutField: "timeout",

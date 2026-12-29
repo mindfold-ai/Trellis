@@ -1,0 +1,29 @@
+{
+  "id": "75-p1-generic-subagent-fixes",
+  "name": "75-p1-generic-subagent-fixes",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 75,
+    "disposition": "reference_only"
+  },
+  "title": "Fix P1 generic subagent session isolation and Antigravity non-workspace passthrough (Refs #75)",
+  "description": "Prevent ambient TRELLIS_CONTEXT_ID cross-session bleed in PreToolUse generic subagents (Claude/Antigravity) and pass through Antigravity non-workspace built-in subagents (browser, image-generator) without prompt overwrite.",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-15",
+  "completedAt": "2026-12-15",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

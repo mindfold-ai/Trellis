@@ -1,0 +1,26 @@
+{
+  "id": "antigravity-session",
+  "name": "antigravity-session",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "no_issue"
+  },
+  "title": "Recognize Antigravity agent shell conversations",
+  "description": "Use the observed Antigravity conversation identifier for native Task and Delivery continuation and verify the built CLI.",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-12",
+  "completedAt": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

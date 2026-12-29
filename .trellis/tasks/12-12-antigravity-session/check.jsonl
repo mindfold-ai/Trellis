@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/cli/backend/script-conventions.md", "reason": "Use verified platform environment keys in the shared resolver"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Verify observable session binding and lookup"}

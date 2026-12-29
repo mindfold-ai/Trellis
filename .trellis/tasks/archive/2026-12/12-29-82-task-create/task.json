@@ -1,0 +1,29 @@
+{
+  "id": "82-task-create",
+  "name": "82-task-create",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 82,
+    "disposition": "exact_source"
+  },
+  "title": "Single-pass task creation across worktrees",
+  "description": "Expose native creation and reduce Git processes during TaskId checks",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-29",
+  "completedAt": "2026-12-29",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

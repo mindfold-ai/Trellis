@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "Verify Antigravity passthrough and generic subagent isolation contracts"}
+{"file": ".trellis/spec/cli/backend/quality-guidelines.md", "reason": "Strict TypeScript, ESLint, and Python typecheck compliance"}

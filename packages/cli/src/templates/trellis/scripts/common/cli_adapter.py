@@ -122,7 +122,7 @@ class CLIAdapter:
         elif self.platform == "gemini":
             return ".gemini"
         elif self.platform == "antigravity":
-            return ".agent"
+            return ".agents"
         elif self.platform == "devin":
             return ".devin"
         elif self.platform == "qoder":
@@ -233,7 +233,18 @@ class CLIAdapter:
                 return workflow_dir / f"trellis-{filename}"
             return workflow_dir / Path(*parts)
 
-        if self.platform in ("antigravity", "kilo"):
+        if self.platform == "antigravity":
+            skills_dir = self.get_config_dir(project_root) / "skills"
+            if not parts:
+                return skills_dir
+            if len(parts) >= 2 and parts[0] == "trellis":
+                filename = parts[-1]
+                if filename.endswith(".md"):
+                    filename = filename[:-3]
+                return skills_dir / f"trellis-{filename}" / "SKILL.md"
+            return skills_dir / Path(*parts)
+
+        if self.platform == "kilo":
             workflow_dir = self.get_config_dir(project_root) / "workflows"
             if not parts:
                 return workflow_dir
@@ -296,7 +307,7 @@ class CLIAdapter:
         elif self.platform == "gemini":
             return f".gemini/commands/trellis/{name}.toml"
         elif self.platform == "antigravity":
-            return f".agent/workflows/{name}.md"
+            return f".agents/skills/trellis-{name}/SKILL.md"
         elif self.platform == "devin":
             return f".devin/workflows/trellis-{name}.md"
         elif self.platform == "kilo":
@@ -782,7 +793,7 @@ def detect_platform(project_root: Path) -> Platform:
     7. .kilocode directory exists → kilo
     8. .kiro/skills exists and no other platform dirs → kiro
     9. .agent/workflows exists and no other platform dirs → antigravity
-    10. .devin/workflows (or legacy .windsurf/workflows) exists and no other platform dirs → devin
+    10. .devin/workflows exists and no other platform dirs → devin
     11. .codebuddy directory exists → codebuddy
     12. .qoder directory exists → qoder
     13. .github/copilot directory exists → copilot
@@ -861,22 +872,18 @@ def detect_platform(project_root: Path) -> Platform:
     ):
         return "kiro"
 
-    # Check for Antigravity workflow directory only when no other platform config exists
+    # Check for Antigravity hooks.json or legacy workflow directory only when no other platform config exists
     if (
-        project_root / ".agent" / "workflows"
-    ).is_dir() and not _has_other_platform_dir(
-        project_root, {".agent", ".gemini"}
+        (project_root / ".agents" / "hooks.json").is_file()
+        or (project_root / ".agent" / "workflows").is_dir()
+    ) and not _has_other_platform_dir(
+        project_root, {".agents", ".agent", ".gemini"}
     ):
         return "antigravity"
 
-    # Check for Devin workflow directory only when no other platform config
-    # exists. `.windsurf/workflows` is the legacy pre-rename path (still detected
-    # as devin for back-compat until users migrate via `trellis update --migrate`).
-    if (
-        (project_root / ".devin" / "workflows").is_dir()
-        or (project_root / ".windsurf" / "workflows").is_dir()
-    ) and not _has_other_platform_dir(
-        project_root, {".devin", ".windsurf"}
+    # Check for Devin workflow directory only when no other platform config exists.
+    if (project_root / ".devin" / "workflows").is_dir() and not _has_other_platform_dir(
+        project_root, {".devin"}
     ):
         return "devin"
 

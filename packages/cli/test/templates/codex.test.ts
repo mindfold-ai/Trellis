@@ -61,13 +61,21 @@ describe("codex getAllAgents", () => {
 });
 
 describe("codex native sub-agent hooks", () => {
-  it("preserves main-session workflow injection and scopes SubagentStart to Trellis roles", () => {
+  it("registers SessionStart, UserPromptSubmit, and matcher-free SubagentStart", () => {
     const config = JSON.parse(getHooksConfig()) as {
       hooks: Record<
         string,
-        { matcher?: string; hooks: { command: string }[] }[]
+        { matcher?: string; hooks: { command: string; timeout?: number }[] }[]
       >;
     };
+
+    expect(config.hooks.SessionStart).toHaveLength(1);
+    const sessionStart = config.hooks.SessionStart[0];
+    expect(sessionStart?.matcher).toBeUndefined();
+    expect(sessionStart?.hooks[0]?.command).toContain(
+      ".codex/hooks/session-start.py",
+    );
+    expect(sessionStart?.hooks[0]?.timeout).toBeGreaterThanOrEqual(30);
 
     expect(config.hooks.UserPromptSubmit).toHaveLength(1);
     expect(config.hooks.UserPromptSubmit[0]?.hooks[0]?.command).toContain(
@@ -76,14 +84,7 @@ describe("codex native sub-agent hooks", () => {
 
     expect(config.hooks.SubagentStart).toHaveLength(1);
     const subagentStart = config.hooks.SubagentStart[0];
-    expect(subagentStart?.matcher).toBe(
-      "^(?:trellis-implement|trellis-check|trellis-research)$",
-    );
-    const matcher = new RegExp(subagentStart?.matcher ?? "");
-    expect(matcher.test("trellis-implement")).toBe(true);
-    expect(matcher.test("trellis-check")).toBe(true);
-    expect(matcher.test("trellis-research")).toBe(true);
-    expect(matcher.test("trellis-implement-extra")).toBe(false);
+    expect(subagentStart?.matcher).toBeUndefined();
     expect(subagentStart?.hooks[0]?.command).toContain(
       ".codex/hooks/inject-subagent-context.py",
     );

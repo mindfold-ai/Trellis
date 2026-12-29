@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/cli/backend/platform-integration.md", "reason": "Antigravity platform registry, shared hooks, and .agents/skills neutral rendering rules"}
+{"file": ".trellis/spec/cli/backend/configurator-shared.md", "reason": "Single template map contract and configurator invariants"}
+{"file": ".trellis/spec/cli/backend/script-conventions.md", "reason": "Python 3.9+ standards, active_task.py contract, and dual-tree parity"}
+{"file": ".trellis/spec/cli/backend/uninstall-scrubbers.md", "reason": "Pure scrubber invariants for .agents/hooks.json"}

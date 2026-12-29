@@ -6,6 +6,7 @@ This module provides shared functionality used by other Trellis scripts.
 
 import io
 import sys
+from typing import TYPE_CHECKING
 
 # =============================================================================
 # Windows Encoding Fix (MUST be at top, before any other output)
@@ -57,24 +58,14 @@ def configure_encoding() -> None:
 
 from .paths import (
     DIR_WORKFLOW,
-    DIR_WORKSPACE,
     DIR_TASKS,
     DIR_ARCHIVE,
     DIR_SPEC,
     DIR_SCRIPTS,
-    FILE_DEVELOPER,
     FILE_CURRENT_TASK,
     FILE_TASK_JSON,
-    FILE_JOURNAL_PREFIX,
-    ENV_DEVELOPER,
-    DEVELOPER_HINT,
     get_repo_root,
-    get_developer,
-    check_developer,
     get_tasks_dir,
-    get_workspace_dir,
-    get_active_journal_file,
-    count_lines,
     get_current_task,
     get_current_task_abs,
     normalize_task_ref,
@@ -92,3 +83,23 @@ from .active_task import (
     resolve_context_key,
     set_active_task,
 )
+
+
+# Keep hooks and read-only commands independent of the task writer.
+if TYPE_CHECKING:
+    from .task_preflight import (
+        TaskCreationError as TaskCreationError,
+        TaskPreflight as TaskPreflight,
+        preflight_task_creation as preflight_task_creation,
+    )
+    from .task_store import task_creation as task_creation
+
+
+def __getattr__(name: str):
+    if name == "task_creation":
+        from .task_store import task_creation
+        return task_creation
+    if name in ("TaskCreationError", "TaskPreflight", "preflight_task_creation"):
+        from . import task_preflight
+        return getattr(task_preflight, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

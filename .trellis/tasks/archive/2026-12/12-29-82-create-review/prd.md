@@ -1,0 +1,2 @@
+# PR 83 review
+Resolve only the seven confirmed gaps. Preserve #567 storage roots while rejecting archive links and escaping targets, with exact error locations. Active identity errors precede archive occupancy. Reject unwritable names before allocation and invalid explicit writer inputs. Omit detached history, cancel queued scans and bound Git shutdown with stderr diagnostics. Verify native session selection and installed API behavior. Keep repository discovery unchanged. Merge after all checks and confirm #82 closure.

@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/cli/backend/task-lifecycle.md", "reason": "Review task creation boundaries and test isolation"}
+{"file": ".trellis/spec/cli/unit-test/conventions.md", "reason": "Review task creation boundaries and test isolation"}

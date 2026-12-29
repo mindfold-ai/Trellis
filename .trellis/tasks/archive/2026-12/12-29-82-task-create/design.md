@@ -1,0 +1,4 @@
+# Contract
+Expose common.preflight_task_creation(repo_root, task_id, *, dir_name=None, task_ref=None) and common.task_creation(repo_root, task_id, *, dir_name=None, task_ref=None) requiring a target for the context. Bind checked identity and path through one synchronous handle.create(target_checkout, *, title, slug, task_id, description, source, base_branch, schema_version, date_prefix, scope, no_start). Reuse native CLI validation and writer. Consume before target validation and invalidate on exit. Caller owns checkout allocation and rollback.
+
+Compare direct disk observations with a clean-tree reuse candidate. Preserve ordered workspace identity, disk semantics and batched immutable branch OID reads. Keep facts local and surface code, source, workspace/ref and path on failure. No persisted cache, bypass, locks or global environment changes. Revert both script copies together.

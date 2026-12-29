@@ -1,0 +1,27 @@
+{
+  "trellis": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "{{PYTHON_CMD}} ./hooks/session-start.py"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "{{PYTHON_CMD}} ./hooks/inject-workflow-state.py"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON_CMD}} ./hooks/inject-subagent-context.py"
+          }
+        ]
+      }
+    ]
+  }
+}

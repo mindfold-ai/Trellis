@@ -1,0 +1,29 @@
+{
+  "id": "75-lifecycle-hooks-subagent",
+  "name": "75-lifecycle-hooks-subagent",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 75,
+    "disposition": "exact_source"
+  },
+  "title": "Multi-platform lifecycle hooks and generic subagent context injection (#75)",
+  "description": "Register Codex SessionStart, add Claude SessionStart resume matcher, remove SubagentStart matcher and inject-subagent-context.py role whitelist with concise generic subagent context injection across Codex/Claude/Antigravity, and verify multi-platform init/update/uninstall and live hosts.",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-14",
+  "completedAt": "2026-12-14",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
