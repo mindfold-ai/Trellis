@@ -1,0 +1,29 @@
+{
+  "id": "82-create-review",
+  "name": "82-create-review",
+  "lifecycle_generation": 0,
+  "source": {
+    "kind": "issue",
+    "repo_ref": "castbox/Trellis",
+    "number": 82,
+    "disposition": "reference_only"
+  },
+  "title": "Repair PR 83 task creation boundaries",
+  "description": "Address seven reviewed creation, scan, stream and regression gaps in PR 83",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": "cli",
+  "priority": "P2",
+  "createdAt": "2026-12-29",
+  "completedAt": "2026-12-29",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
