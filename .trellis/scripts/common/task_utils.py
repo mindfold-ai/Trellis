@@ -32,8 +32,6 @@ from .path_boundary import ProjectPathError, require_project_path
 if TYPE_CHECKING:
     import subprocess
 
-    from .git_objects import TreeEntry
-
 
 # =============================================================================
 # Path Safety
@@ -216,11 +214,11 @@ def task_id_collisions(
         task_json = directory / FILE_TASK_JSON
         require_project_path(task_json, repo_root)
         task_id, reason = read_task_id_reservation(task_json)
-        _check_reservation(requested, tasks_dir, directory, task_id, reason, conflicts)
+        check_reservation(requested, tasks_dir, directory, task_id, reason, conflicts)
     return conflicts
 
 
-def _check_reservation(
+def check_reservation(
     requested: str, tasks_dir: Path, directory: Path,
     task_id: str | None, reason: str | None, conflicts: list[str],
 ) -> None:
@@ -279,35 +277,6 @@ def task_blob_reservation(payload: bytes) -> TaskReservation:
     if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
         return TaskReservation(None, JSON_READ_INVALID_TASK_ID, str(task_id).casefold())
     return TaskReservation(task_id, None, task_id.casefold())
-
-
-def check_task_tree(
-    requested: str, tasks_dir: Path, entries: dict[str, TreeEntry], reservations: dict[str, TaskReservation],
-) -> bool:
-    """Check ordinary tree directories in disk order, or request a filesystem scan."""
-    directories: list[tuple[str, ...]] = []
-    seen: set[str] = set()
-    for path, entry in entries.items():
-        folded = path.casefold()
-        name = path.rsplit("/", 1)[-1]
-        if (entry.mode in {"120000", "160000"} or folded in seen
-                or (folded == "archive" and path != "archive")
-                or (name.casefold() == FILE_TASK_JSON and (name != FILE_TASK_JSON or entry.kind != "blob"))):
-            return False
-        seen.add(folded)
-        if entry.kind == "tree":
-            parts = tuple(path.split("/"))
-            if len(parts) == (3 if parts[0] == "archive" else 1):
-                directories.append(parts)
-
-    conflicts: list[str] = []
-    for parts in sorted(directories, key=lambda parts: (len(parts), parts)):
-        metadata = entries.get("/".join((*parts, FILE_TASK_JSON)))
-        reservation = reservations[metadata.oid] if metadata else TaskReservation(None, JSON_READ_MISSING)
-        _check_reservation(requested, tasks_dir, tasks_dir.joinpath(*parts),
-                           reservation.task_id, reservation.reason, conflicts)
-    _raise_collisions(requested, conflicts)
-    return True
 
 
 def find_task_by_name(task_name: str, tasks_dir: Path, repo_root: Path | None = None) -> Path | None:

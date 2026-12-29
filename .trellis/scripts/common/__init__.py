@@ -6,6 +6,7 @@ This module provides shared functionality used by other Trellis scripts.
 
 import io
 import sys
+from typing import TYPE_CHECKING
 
 # =============================================================================
 # Windows Encoding Fix (MUST be at top, before any other output)
@@ -82,3 +83,23 @@ from .active_task import (
     resolve_context_key,
     set_active_task,
 )
+
+
+# Keep hooks and read-only commands independent of the task writer.
+if TYPE_CHECKING:
+    from .task_preflight import (
+        TaskCreationError as TaskCreationError,
+        TaskPreflight as TaskPreflight,
+        preflight_task_creation as preflight_task_creation,
+    )
+    from .task_store import task_creation as task_creation
+
+
+def __getattr__(name: str):
+    if name == "task_creation":
+        from .task_store import task_creation
+        return task_creation
+    if name in ("TaskCreationError", "TaskPreflight", "preflight_task_creation"):
+        from . import task_preflight
+        return getattr(task_preflight, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

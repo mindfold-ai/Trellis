@@ -50,9 +50,7 @@ batches = []
 run = subprocess.run
 def record(command, **kwargs):
     if "--batch-check" in command:
-        requests = kwargs["stdin"]
-        batches.append(len(requests.readlines()))
-        requests.seek(0)
+        batches.append(len(kwargs["input"].splitlines()))
     return run(command, **kwargs)
 subprocess.run = record
 resolved = resolve_subtrees(Path.cwd(), heads, prefix)
@@ -126,6 +124,10 @@ oids=[tree['with\\nnewline'].oid,tree['empty'].oid]
 facts=git_objects.read_blob_facts(root,oids+oids,consume)
 assert len(facts)==2 and sorted(calls)==[0,2*1024*1024]
 assert all(file.closed for file in files)
+before=len(files)
+calls.clear()
+assert git_objects.read_blob_facts(root,oids+oids,consume,stream_only=True)==facts
+assert sorted(calls)==[0,2*1024*1024] and len(files)==before
 git_objects.verify_blob_objects(root,oids+oids)
 assert all(file.closed for file in files)
 def invalid_json(stream,size): return json.loads(stream.read(size).decode('utf-8'))
@@ -154,5 +156,5 @@ it.skipIf(!available)("expands each task tree once across worktrees and refs, re
   });
   expect(result.status, result.stderr).toBe(0);
   const counts = JSON.parse(result.stdout.trim().split("\n").pop() ?? "");
-  expect(counts).toMatchObject({ trees: 2, disk: 0, blobs: 100 });
+  expect(counts).toMatchObject({ trees: 2, disk: 500, blobs: 100, probes: 0 });
 }, 30_000);

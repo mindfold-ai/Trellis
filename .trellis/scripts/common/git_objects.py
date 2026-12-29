@@ -1,6 +1,7 @@
 """Operation-local immutable tree snapshots and bounded, spooled blob reads."""
 from __future__ import annotations
 
+import io
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -59,16 +60,15 @@ def resolve_subtrees(root: Path, revisions: list[str], prefix: str, *,
         command.append("-z")
     for offset in range(0, len(unique), BATCH_SIZE // 2):
         batch = unique[offset:offset + BATCH_SIZE // 2]
-        with tempfile.TemporaryFile() as requests, tempfile.TemporaryFile() as output:
+        with io.BytesIO() as requests:
             for revision in batch:
                 if "\n" in revision:
                     raise ValueError("newline in Git batch query")
                 requests.write(f"{revision}^{{commit}}{separator}{revision}:{prefix}{separator}".encode(
                     "utf-8", errors="surrogateescape"))
-            requests.seek(0)
-            subprocess.run(command, stdin=requests, stdout=output,
-                           stderr=subprocess.PIPE, check=True, timeout=20, env=env)
-            output.seek(0)
+            result_rows = subprocess.run(command, input=requests.getvalue(), capture_output=True,
+                                         check=True, timeout=20, env=env)
+            output = io.BytesIO(result_rows.stdout)
             missing: list[bytes] = []
             for revision in batch:
                 commit = output.readline().split()
@@ -135,23 +135,57 @@ def read_tree(root: Path, revision: str, scope: str | None = None,
     return entries
 
 
+def _stream_blobs(root: Path, batch: list[str], observe: Callable[[BinaryIO, int], Fact],
+                  env: dict[str, str] | None) -> dict[str, Fact]:
+    """Pure reads: request one OID at a time so neither pipe can fill while writing."""
+    facts = {}
+    command = ["git", "-C", str(root), "cat-file", "--batch"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env) as process:
+        assert process.stdin is not None and process.stdout is not None
+        for oid in batch:
+            process.stdin.write((oid + "\n").encode("ascii"))
+            process.stdin.flush()
+            header = process.stdout.readline(256).split()
+            if len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"] or not header[2].isdigit():
+                raise ValueError(f"unreadable Git blob: {oid}")
+            size = int(header[2])
+            body = process.stdout.read(size)
+            if len(body) != size or process.stdout.read(1) != b"\n":
+                raise ValueError(f"invalid Git blob body: {oid}")
+            with io.BytesIO(body) as stream:
+                facts[oid] = observe(stream, size)
+                if stream.tell() != size:
+                    raise ValueError(f"incomplete Git blob read: {oid}")
+        process.stdin.close()
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
+    return facts
+
+
 def read_blob_facts(root: Path, oids: list[str], observe: Callable[[BinaryIO, int], Fact],
                     *, batch_size: int = BATCH_SIZE, exact_commit: str | None = None,
-                    env: dict[str, str] | None = None) -> dict[str, Fact]:
+                    env: dict[str, str] | None = None, stream_only: bool = False) -> dict[str, Fact]:
     """Read each unique blob once; observers retain reduced facts, not bodies.
 
+    stream_only reads a single body at a time without filesystem writes.
     Regular temporary request/output files avoid duplex-pipe deadlocks. Each
     observer consumes exactly one body using bounded reads; batches and files
     close even when Git or an observer fails. Optional exact_commit validates
     the first returned full OID/type using metadata only; this control request
     counts toward batch_size and produces no content fact or body transport.
     """
+    if stream_only and exact_commit is not None:
+        raise ValueError("stream_only accepts blob queries only")
     unique = list(dict.fromkeys(oids))
     if exact_commit is not None:
         unique.insert(0, exact_commit)
     facts = {}
     for offset in range(0, len(unique), batch_size):
         batch = unique[offset:offset + batch_size]
+        if stream_only:
+            facts.update(_stream_blobs(root, batch, observe, env))
+            continue
         with tempfile.TemporaryFile() as requests, tempfile.TemporaryFile() as output:
             commit_control_batch = exact_commit is not None and offset == 0
             lines = (["info " + batch[0]] + ["contents " + oid for oid in batch[1:]]

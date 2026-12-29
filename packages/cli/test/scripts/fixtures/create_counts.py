@@ -39,12 +39,13 @@ def measure(root: Path, scripts: Path) -> dict[str, float]:
     sys.path.insert(0, str(scripts))
     from common import git_objects, task_utils
 
-    counts = {"trees": 0, "disk": 0, "blobs": 0}
+    counts = {"trees": 0, "blobs": 0, "probes": 0}
+    reads = []
     original_read = task_utils.read_task_id_reservation
     original_batch = git_objects.read_blob_facts
 
     def reservation(*args, **kwargs):
-        counts["disk"] += 1
+        reads.append(1)
         return original_read(*args, **kwargs)
 
     def batch(root, oids, observe, **kwargs):
@@ -54,6 +55,10 @@ def measure(root: Path, scripts: Path) -> dict[str, float]:
         return original_batch(root, oids, count_body, **kwargs)
 
     def audit(event, args):
+        if event == "subprocess.Popen" and ("status" in args[1] or "ls-files" in args[1]
+                                            or ("rev-parse" in args[1] and "-C" in args[1]
+                                                and Path(args[1][args[1].index("-C") + 1]).resolve() != root.resolve())):
+            counts["probes"] += 1
         if event == "subprocess.Popen" and "ls-tree" in args[1] and "-r" in args[1]:
             counts["trees"] += 1
 
@@ -73,7 +78,7 @@ def measure(root: Path, scripts: Path) -> dict[str, float]:
     finally:
         os.chdir(previous)
     assert len(list(tasks.glob("*-fresh/task.json"))) == 1
-    return {**counts, "seconds": time.monotonic() - start}
+    return {**counts, "disk": len(reads), "seconds": time.monotonic() - start}
 
 
 if __name__ == "__main__":

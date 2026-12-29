@@ -302,37 +302,51 @@ workspace. Preserve both only when the archive TaskId matches the basename
 after the existing date-prefix normalization. This admits no active authority
 and does not permit malformed or record-bearing roots to claim the alias.
 
-## Operation-local create identity observations
+## Operation-local task creation
 
-**Scope.** Each standalone `task.py create` refreshes registered workspaces
-and local/remote tips. Share immutable observations only within this invocation.
-Reservations confer no lifecycle or migration authority.
+**Choose one entry from `common`.** Use the first for a read-only answer.
+For allocation followed by creation, enter the second directly. Both scan
+registered workspaces and local/remote branch tips once per call.
 
-**Interfaces.** Capture HEADs in `repository_facts`. Use `is_clean_checkout(root,
-prefix)` per eligible worktree and `resolve_subtrees(root, revisions, prefix)`
-at Git top level with the same literal project-relative tasks prefix.
+```python
+# Standalone inspection
+facts = preflight_task_creation(repo_root, task_id, dir_name=None, task_ref=None)
 
-**Reuse boundary.** Validate workspace paths first. Isolate Git directory,
-worktree, common directory and index variables. Require empty status including
-ignored/untracked files, ordinary index flags, no extra directories and no
-filter, encoding or ident transforms. Expand each tree OID once. Consume each
-metadata blob completely once in bounded, spooled batches, release temporary
-files on exit and keep only reduced facts in memory.
+# Creation with its own preflight
+with task_creation(repo_root, task_id, dir_name=dir_name) as writer:
+    path = writer.create(target_checkout, title=title, description=description,
+                         slug=slug, task_id=task_id, source=None, base_branch=None,
+                         schema_version=None, date_prefix=None, scope=None, no_start=False)
+```
+
+**Boundary.** Supply a plain directory or `task_ref=".trellis/tasks/<dir>"`
+(required for the context). Frozen `TaskPreflight` facts describe availability only.
+Keep allocation and rollback inside the caller’s transaction. The first write
+attempt consumes the handle. Exit invalidates it even on exceptions. Match the
+ID and `MM-DD-<slug>` (explicit prefix or local date). Recheck only the target
+at the same project suffix and Git common directory, or the original non-Git
+root. Return the absolute directory after native record, PRD, applicable
+manifests, selection and hooks. See [Task Records](#task-records) for schema
+and source. CLI creation keeps checkout-local slug checks and diagnostics.
+
+**Failures.** Catch `TaskCreationError` as `TaskIdentityError` or
+`SessionBindingError`. Read `code`, `source` (argument, workspace, history),
+and applicable `workspace`, `ref`, `path` directly.
 
 | Input | Required check and signal |
 | --- | --- |
-| Non-Git, unborn, dirty, transformed, linked or case-ambiguous workspace | Run disk `require_unique_task_id` per workspace. |
-| Ordinary clean tree, including detached HEAD | Check sorted active then archived directories once. Preserve exact/case-fold diagnostics, active `task_metadata_<reason>` errors and visible names for missing or unreadable archived metadata and missing active metadata. |
-| Branch tree | Independently reserve stringified, case-folded IDs including numbers. Ignore malformed JSON, BOM and invalid UTF-8. Report project-relative path and representative commit. Read metadata gitlinks inside the tree with `git show`. |
-| Absent or non-tree prefix | Skip expansion for absent paths and non-trees, including a two-field `<oid> submodule` at the prefix. Validate the commit and distinguish lost tree objects from absent paths. |
-| Failed Git reads or path violations | Abort before task or session writes. |
+| Live workspace, including detached, dirty, transformed and unborn checkouts | Read disk in sorted workspace, active then archive order. Preserve exact/case-fold diagnostics, active `task_metadata_<reason>` errors and visible names for missing active or missing/unreadable archived metadata. |
+| Requested target | Check active and archived names including empty directories. Report `task_ref_occupied` or `task_id_collision` before writing. |
+| Branch tree | Reserve stringified, case-folded IDs including numbers. Ignore malformed JSON, BOM and invalid UTF-8. Report project-relative path and representative commit. Read metadata gitlinks with `git show`. |
+| Missing or non-tree prefix | Skip expansion, including a submodule prefix. Validate commits and distinguish lost objects from absent paths. |
+| Git failure, path violation or invalid active metadata | Abort before task or session writes. |
 
-**Cases.** Two commits sharing a tree share one expansion. A modified sibling
-still reserves its disk ID. A lost subtree blocks creation.
+**Reuse.** Isolate Git directory, worktree, common directory and index variables.
+Resolve literal project prefixes in batches. Share each tree expansion and
+stream each metadata blob once per scan. Identical HEADs still need independent
+disk reads. Discard observations on return.
 
-**Evidence.** Run the CLI script suites `git-objects`, `task-create-worktrees`
-and `task-identity-source`. The five-worktree fixture asserts two recursive
-expansions, zero disk reservations and 100 blob reads across 20 tips.
-
-**Pitfall.** A commit key repeats tree work. Key observations by object OID
-and keep separate workspace and history verdicts even for identical bytes.
+**Evidence.** Run `task-creation`, `git-objects`, `task-create-worktrees` and
+`task-identity-source`. Check zero preflight writes, one scan through a new
+checkout, rejected reuse and immediate CLI visibility. Five worktrees and
+20 tips yield 500 disk reads, two expansions and 100 blob reads.

@@ -62,7 +62,7 @@ function reject(id: string, reason: string, hookEnv: NodeJS.ProcessEnv = {}) {
 
 // A clean tree and disk can return the same collision. Observe the actual
 // metadata open and how far checkout inspection went, without replacing Git.
-function expectDisk(stage: "direct" | "attributes" | "tree") {
+function expectDisk() {
   fs.writeFileSync(
     path.join(sandbox, "sitecustomize.py"),
     `
@@ -71,7 +71,7 @@ def audit(event, args):
     if event == "open" and args[0] == os.environ["METADATA"]:
         print("probe:disk", file=sys.stderr)
     if event == "subprocess.Popen":
-        for command in ("status", "ls-tree"):
+        for command in ("status", "ls-files"):
             if command in args[1]:
                 print("probe:" + command, file=sys.stderr)
 sys.addaudithook(audit)
@@ -82,8 +82,7 @@ sys.addaudithook(audit)
     METADATA: path.join(sibling, file),
   });
   expect(trace).toContain("probe:disk");
-  expect(trace.includes("probe:status")).toBe(stage !== "direct");
-  expect(trace.includes("probe:ls-tree")).toBe(stage === "tree");
+  expect(trace).not.toMatch(/probe:(status|ls-files)/);
 }
 
 describe("create across registered worktrees", () => {
@@ -248,7 +247,7 @@ describe("create across registered worktrees", () => {
       write(".gitattributes", `task.json ${attribute}\n`);
       write(file, '{"id":"original"}');
       commit();
-      expectDisk("attributes");
+      expectDisk();
     },
   );
 
@@ -285,14 +284,14 @@ describe("create across registered worktrees", () => {
         }
       }
       commit();
-      expectDisk("tree");
+      expectDisk();
     },
   );
 
   it("scans an unborn sibling directly on disk", () => {
     git(sibling, "switch", "-q", "--orphan", "unborn");
     write(file, '{"id":"original"}');
-    expectDisk("direct");
+    expectDisk();
   });
 
   it.skipIf(process.platform === "win32").each([`${project}/.trellis`, tasks])(
@@ -304,7 +303,7 @@ describe("create across registered worktrees", () => {
       fs.mkdirSync(backing);
       fs.symlinkSync(backing, link);
       write(file, '{"id":"original"}');
-      expectDisk("direct");
+      expectDisk();
     },
   );
 
