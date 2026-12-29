@@ -33,7 +33,9 @@ def measure(root: Path, scripts: Path) -> dict[str, float]:
         git("commit", "--allow-empty", "-qm", str(index))
         namespace = "heads" if index % 2 else "remotes/origin"
         git("update-ref", f"refs/{namespace}/fixture-{index}", "HEAD")
-        if index in (0, 1, 10, 11):
+        if index == 0:
+            git("worktree", "add", "-q", "-b", "linked", str(root.parent / "linked"), "HEAD")
+        elif index in (1, 10, 11):
             git("worktree", "add", "-q", "--detach", str(root.parent / str(index)), "HEAD")
 
     sys.path.insert(0, str(scripts))

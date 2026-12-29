@@ -65,7 +65,7 @@ from .safe_commit import (
 from .session_storage import RepositoryFacts, SessionBindingError
 from .task_preflight import (
     TaskCreationError, TaskPreflight, preflight_task_creation, require_creation_target,
-    target_workspace_facts,
+    _target_name, strip_blank, target_workspace_facts,
 )
 from .task_utils import (
     TASK_ID_PATTERN,
@@ -84,32 +84,6 @@ from .task_utils import (
 # =============================================================================
 # Helper Functions
 # =============================================================================
-
-# Characters stripped before deciding whether a title / description is empty.
-# This is deliberately the *union* of Python's str.strip() default set and
-# ECMAScript's String.trim() set, because the two disagree: Python strips
-# U+0085 (NEL) and U+001C-U+001F, which JS keeps; JS strips U+FEFF (BOM),
-# which Python keeps. Stripping the union means anything create accepts is
-# still non-empty after either side trims it, so a record cannot pass here and
-# then be refused as empty by a JS pre-archive validator.
-BLANK_CHARS = (
-    "\t\n\v\f\r"                              # U+0009-U+000D
-    "\x1c\x1d\x1e\x1f"                        # U+001C-U+001F separators (Python only)
-    " "                                       # U+0020 space
-    "\x85"                                    # U+0085 next line (Python only)
-    "\xa0"                                    # U+00A0 no-break space
-    "\u1680"                                  # ogham space mark
-    "\u2000\u2001\u2002\u2003\u2004\u2005"    # en/em quad, en/em/three/four-per-em
-    "\u2006\u2007\u2008\u2009\u200a"          # six-per-em .. hair space
-    "\u2028\u2029"                            # line / paragraph separator
-    "\u202f\u205f\u3000"                      # narrow nbsp, math space, ideographic space
-    "\ufeff"                                  # zero-width no-break space / BOM (JS only)
-)
-
-def strip_blank(value: str | None) -> str:
-    """Return ``value`` with :data:`BLANK_CHARS` trimmed from both ends."""
-    return (value or "").strip(BLANK_CHARS)
-
 
 def _slugify(title: str) -> str:
     """Convert title to slug (only works with ASCII)."""
@@ -376,6 +350,21 @@ def _delivery_schema(repo_root: Path, selected_schema: str | None) -> bool:
     return declared_v2
 
 
+def _valid_date_prefix(value: str) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{2}-[0-9]{2}", value):
+        return False
+    try:
+        datetime(2000, int(value[:2]), int(value[3:]))
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_slug(slug: str) -> bool:
+    return (isinstance(slug, str) and bool(slug) and slug == strip_blank(slug)
+            and not any(part in slug for part in ("/", "\\", "..", "\x00")))
+
+
 class _TaskCreation:
     """An in-process, single-use writer owned by task_creation."""
 
@@ -398,19 +387,15 @@ class _TaskCreation:
             raise TaskCreationError("creation_inactive", "Task creation context is inactive")
         if (not isinstance(title, str) or not strip_blank(title)
                 or not isinstance(description, str) or not strip_blank(description)
-                or not isinstance(slug, str) or not strip_blank(slug)
-                or any(part in slug for part in ("/", "\\", "..", "\x00"))
+                or not _valid_slug(slug)
+                or (base_branch is not None and (not isinstance(base_branch, str) or not strip_blank(base_branch)))
                 or not isinstance(no_start, bool)
-                or any(v is not None and not isinstance(v, str) for v in (scope, base_branch))):
+                or (scope is not None and not isinstance(scope, str))):
             raise TaskCreationError("invalid_argument", "Invalid task creation arguments")
         if date_prefix is None:
             date_prefix = generate_task_date_prefix()
-        try:
-            if not isinstance(date_prefix, str) or not re.fullmatch(r"[0-9]{2}-[0-9]{2}", date_prefix):
-                raise ValueError
-            datetime.strptime("2000-" + date_prefix, "%Y-%m-%d")
-        except ValueError as exc:
-            raise TaskCreationError("invalid_argument", "Expected a valid MM-DD date_prefix") from exc
+        if not _valid_date_prefix(date_prefix):
+            raise TaskCreationError("invalid_argument", "Expected a valid MM-DD date_prefix")
         dir_name = f"{date_prefix}-{slug}"
         if task_id != checked.task_id or dir_name != checked.dir_name:
             raise TaskCreationError("creation_mismatch", "Task identity or directory differs from preflight")
@@ -418,9 +403,15 @@ class _TaskCreation:
         facts = require_creation_target(checked, target_checkout)
         root = facts.invocation_root
         try:
+            is_v2 = _delivery_schema(root, schema_version)
+        except ProjectPathError as exc:
+            raise TaskCreationError(
+                "unsafe_path", str(exc), source="workspace", workspace=root, path=".trellis/workflow.md",
+            ) from exc
+        try:
             return _write_task(
                 root, task_id, dir_name, title=title, description=strip_blank(description), slug=slug,
-                source=source, explicit_base_branch=base_branch, is_v2=_delivery_schema(root, schema_version),
+                source=source, explicit_base_branch=base_branch, is_v2=is_v2,
                 scope=scope, no_start=no_start, package=resolve_package(repo_root=root),
                 common_dir=facts.common_dir, session_facts=facts,
             )
@@ -436,10 +427,13 @@ def task_creation(
     repo_root: Path, task_id: str, *, dir_name: str | None = None, task_ref: str | None = None,
 ) -> Iterator[_TaskCreation]:
     """Preflight on entry. The caller owns checkout allocation and rollback."""
-    if dir_name is None and task_ref is None:
+    name = _target_name(dir_name, task_ref)
+    if name is None:
         raise TaskCreationError("invalid_argument", "Specify dir_name or task_ref for task creation")
+    if not _valid_date_prefix(name[:5]) or name[5:6] != "-" or not _valid_slug(name[6:]):
+        raise TaskCreationError("invalid_task_ref", f"Expected MM-DD-<slug>: {name!r}")
     writer = _TaskCreation()
-    writer._checked = preflight_task_creation(repo_root, task_id, dir_name=dir_name, task_ref=task_ref)
+    writer._checked = preflight_task_creation(repo_root, task_id, dir_name=name)
     try:
         yield writer
     finally:

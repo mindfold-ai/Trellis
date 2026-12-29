@@ -304,30 +304,27 @@ and does not permit malformed or record-bearing roots to claim the alias.
 
 ## Operation-local task creation
 
-**Choose one entry from `common`.** Use the first for a read-only answer.
-For allocation followed by creation, enter the second directly. Both scan
-registered workspaces and local/remote branch tips once per call.
+**Public API in `common`.** Inspect with `preflight_task_creation` or use
+`with task_creation(...) as writer` for one full scan before allocation.
 
 ```python
-# Standalone inspection
-facts = preflight_task_creation(repo_root, task_id, dir_name=None, task_ref=None)
-
-# Creation with its own preflight
-with task_creation(repo_root, task_id, dir_name=dir_name) as writer:
-    path = writer.create(target_checkout, title=title, description=description,
-                         slug=slug, task_id=task_id, source=None, base_branch=None,
-                         schema_version=None, date_prefix=None, scope=None, no_start=False)
+def preflight_task_creation(repo_root, task_id, *, dir_name=None, task_ref=None) -> TaskPreflight: ...
+def task_creation(repo_root, task_id, *, dir_name=None, task_ref=None): ...
+# writer method
+def create(target_checkout, *, title, description, slug, task_id, source=None,
+           base_branch=None, schema_version=None, date_prefix=None, scope=None, no_start=False) -> Path: ...
 ```
 
-**Boundary.** Supply a plain directory or `task_ref=".trellis/tasks/<dir>"`
-(required for the context). Frozen `TaskPreflight` facts describe availability only.
-Keep allocation and rollback inside the caller’s transaction. The first write
-attempt consumes the handle. Exit invalidates it even on exceptions. Match the
-ID and `MM-DD-<slug>` (explicit prefix or local date). Recheck only the target
-at the same project suffix and Git common directory, or the original non-Git
-root. Return the absolute directory after native record, PRD, applicable
-manifests, selection and hooks. See [Task Records](#task-records) for schema
-and source. CLI creation keeps checkout-local slug checks and diagnostics.
+**Boundary.** Inspection returns frozen facts. Context entry requires
+`MM-DD-<slug>` or `.trellis/tasks/MM-DD-<slug>` with a valid date and a
+nonblank, trimmed slug. Allocate and roll back within the caller’s transaction.
+Match ID and directory (explicit date prefix or local date). Supply a nonblank
+branch or omit it. The first attempt consumes the writer. Exit invalidates it.
+
+Recheck only the registered target at the same Git common directory and
+project suffix, or the original non-Git root. Return the absolute directory
+after native record, PRD, applicable manifests, selection and hooks. See
+[Task Records](#task-records) for schema and source. CLI slug checks stay local.
 
 **Failures.** Catch `TaskCreationError` as `TaskIdentityError` or
 `SessionBindingError`. Read `code`, `source` (argument, workspace, history),
@@ -335,18 +332,20 @@ and applicable `workspace`, `ref`, `path` directly.
 
 | Input | Required check and signal |
 | --- | --- |
-| Live workspace, including detached, dirty, transformed and unborn checkouts | Read disk in sorted workspace, active then archive order. Preserve exact/case-fold diagnostics, active `task_metadata_<reason>` errors and visible names for missing active or missing/unreadable archived metadata. |
-| Requested target | Check active and archived names including empty directories. Report `task_ref_occupied` or `task_id_collision` before writing. |
+| Live workspace, including detached, dirty, transformed and unborn checkouts | Read disk in sorted workspace order. Report active collisions before inspecting archives. Preserve exact/case-fold diagnostics, active `task_metadata_<reason>` errors and visible names for missing active or missing/unreadable archived metadata. |
+| Storage | Allow external `.trellis` and tasks roots under `require_project_path`. Reject archive and month symlinks. Report escaping target, metadata or workflow links as `unsafe_path` at the offending path. |
+| Requested target | Check path safety before occupancy, including empty directories. Report `task_ref_occupied` or `task_id_collision` before writing. |
 | Branch tree | Reserve stringified, case-folded IDs including numbers. Ignore malformed JSON, BOM and invalid UTF-8. Report project-relative path and representative commit. Read metadata gitlinks with `git show`. |
 | Missing or non-tree prefix | Skip expansion, including a submodule prefix. Validate commits and distinguish lost objects from absent paths. |
 | Git failure, path violation or invalid active metadata | Abort before task or session writes. |
 
 **Reuse.** Isolate Git directory, worktree, common directory and index variables.
-Resolve literal project prefixes in batches. Share each tree expansion and
-stream each metadata blob once per scan. Identical HEADs still need independent
-disk reads. Discard observations on return.
+Batch literal project prefixes for local and remote-tracking branch tips only.
+Share each tree expansion and stream each metadata blob once per scan.
+Read each checkout independently, including detached HEADs. Cancel queued
+scans on error, join readers and discard observations before returning.
 
 **Evidence.** Run `task-creation`, `git-objects`, `task-create-worktrees` and
 `task-identity-source`. Check zero preflight writes, one scan through a new
 checkout, rejected reuse and immediate CLI visibility. Five worktrees and
-20 tips yield 500 disk reads, two expansions and 100 blob reads.
+20 distinct tips yield 500 disk reads, two expansions and 100 blob reads.

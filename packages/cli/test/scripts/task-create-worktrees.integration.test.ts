@@ -168,14 +168,14 @@ describe("create across registered worktrees", () => {
     write(`${tasks}/one`, "regular file");
     commit();
     const base = path.join(sibling, tasks);
-    reject(
+    const error = reject(
       "one",
       [
         `${path.join(base, "b")}: case-fold TaskId 'One'`,
         `${path.join(base, "z")}: exact TaskId 'one'`,
-        `${path.join(base, "archive/month/a")}: case-fold TaskId 'ONE'`,
       ].join("; "),
     );
+    expect(error).not.toContain(path.join(base, "archive/month/a"));
   });
 
   it("reserves clean detached active and archived identities, including visible directory names", () => {

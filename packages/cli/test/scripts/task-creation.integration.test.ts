@@ -1,19 +1,42 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { getAllScripts } from "../../src/templates/trellis/index.js";
 
 describe("public Python task creation", () => {
-  it("installs the same preflight module exercised by the Python caller", () => {
-    const file = "common/task_preflight.py";
-    const source = path.resolve(
-      import.meta.dirname,
-      "../../src/templates/trellis/scripts",
-      file,
-    );
-    expect(getAllScripts().get(file)).toBe(readFileSync(source, "utf8"));
+  it("imports and preflights from the installed script bundle", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-api-"));
+    try {
+      const scripts = path.join(root, ".trellis", "scripts");
+      for (const [name, content] of getAllScripts()) {
+        const file = path.join(scripts, name);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, content);
+      }
+      const result = spawnSync(
+        "python3",
+        [
+          "-I",
+          "-B",
+          "-c",
+          `
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / ".trellis/scripts"))
+from common import preflight_task_creation, task_creation
+assert preflight_task_creation(Path.cwd(), "installed").task_id == "installed"
+`,
+        ],
+        { cwd: root, encoding: "utf8" },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(fs.existsSync(path.join(root, ".trellis/tasks"))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it.each(["Preflight", "Creation"])("%s contract", (suite) => {
