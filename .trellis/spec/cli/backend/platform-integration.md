@@ -968,7 +968,8 @@ spawn(
 | `command`           | `process.execPath` when a CLI JS entrypoint is resolved; otherwise `"pi"` fallback                                                                                                                                   |
 | `argsPrefix`        | `[cliJs]` for resolved JS entrypoint; `[]` for fallback                                                                                                                                                              |
 | Prompt transport    | Write delegated prompt to `child.stdin`, never as a positional argv prompt                                                                                                                                           |
-| Output mode         | Use `--mode text`; keep final-output formatter tolerant of structured or diagnostic output                                                                                                                           |
+| Output mode         | Use `--mode json`; judge terminal status from JSON events (`message_end` stopReason/errorMessage + `agent_end`), never from exit code `0` alone                                                                     |
+| Final output bounds | Never return raw JSONL stdout as tool output; ignore intermediate `toolUse` turns for `finalText`; cap final model-visible output to 64 KiB (UTF-8 safe) with a truncation notice                                   |
 | Context             | Forward `TRELLIS_CONTEXT_ID` into the child env when available                                                                                                                                                       |
 | Agent config        | Parse `model`, `thinking`, and `fallbackModels` from `.pi/agents/*.md` frontmatter                                                                                                                                   |
 | Per-call overrides  | `trellis_subagent` tool input may override frontmatter with `model` and `thinking`                                                                                                                                   |
@@ -995,7 +996,10 @@ PATH entries, their parent directories, and parent/lib variants
 | No candidate CLI JS entrypoint exists          | Fall back to `spawn("pi", ["--mode", "text", "-p", "--no-session"])`                 |
 | `AbortSignal` is already aborted               | Reject before spawning                                                               |
 | `AbortSignal` fires after spawn                | Kill the child and reject with `pi subagent cancelled`                               |
-| Child exits non-zero                           | Reject with stderr, else stdout, else an exit-code message                           |
+| Child exits 0 after assistant `error` or `aborted` | Mark run `failed` / `cancelled`, return bounded error message with `failed: true` (`isError: true`), stop `chain` runs |
+| Child exits 0 without `agent_end`                  | Mark run `failed`, return compact diagnostic (last event, running/failed tools, stderr tail) — never raw JSONL stdout   |
+| Child exits non-zero                               | Mark run `failed`, return compact diagnostic (stderr tail or non-JSON text lines + status summary) — never raw JSONL   |
+| Final output exceeds 64 KiB                        | Truncate UTF-8 safely to 64 KiB including truncation notice (applies to single runs and combined parallel results)      |
 | stdout/stderr exceed limits                    | Keep the most recent bytes and prefix output with a truncation notice                |
 
 ### 5. Good / Base / Bad Cases
