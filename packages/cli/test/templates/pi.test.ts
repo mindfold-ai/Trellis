@@ -35,7 +35,12 @@ interface ContextInjectionLimits {
 interface RegisteredPiTool {
   execute: (
     id: string,
-    input: { agent?: string; prompt?: string },
+    input: {
+      agent?: string;
+      prompt?: string;
+      mode?: "single" | "parallel" | "chain";
+      prompts?: string[];
+    },
     signal?: AbortSignal,
     onUpdate?: (result: unknown) => void,
     ctx?: {
@@ -43,7 +48,10 @@ interface RegisteredPiTool {
       model?: { provider?: string; id?: string };
       sessionManager?: { getSessionId?: () => string };
     },
-  ) => Promise<{ content: { type: "text"; text: string }[] }>;
+  ) => Promise<{
+    content: { type: "text"; text: string }[];
+    details?: unknown;
+  }>;
 }
 
 interface PiExtensionInternals {
@@ -940,7 +948,9 @@ fallbackModels:
         'const { writeFileSync } = require("node:fs");',
         `writeFileSync(${JSON.stringify(capturedArgs)}, JSON.stringify(process.argv.slice(2)));`,
         `writeFileSync(${JSON.stringify(capturedCwd)}, process.cwd());`,
-        'process.stdout.write(JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "fake child ok" }] } }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fake child ok" }] } }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");',
         "",
       ].join("\n"),
     );
@@ -1113,7 +1123,9 @@ fallbackModels:
         "  PI_SESSION_ID: process.env.PI_SESSION_ID ?? null,",
         "  PI_SESSIONID: process.env.PI_SESSIONID ?? null,",
         "}));",
-        'process.stdout.write(JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "fake child ok" }] } }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "fake child ok" }] } }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");',
         "",
       ].join("\n"),
     );
@@ -1270,6 +1282,17 @@ describe("pi extension: context injection limits (issue #441)", () => {
         }).not.toThrow();
       }
       expect(truncateUtf8(data, 4).toString("utf-8")).toBe("caf");
+    });
+
+    it("preserves a multi-byte UTF-8 character ending right at cap", () => {
+      const { truncateUtf8 } = loadExtensionInternals();
+      const data = Buffer.from("x€y", "utf-8"); // x (1B) + € (3B) + y (1B)
+      expect(truncateUtf8(data, 4).toString("utf-8")).toBe("x€");
+      for (let cap = 0; cap <= data.length; cap++) {
+        expect(truncateUtf8(data, cap).toString("utf-8")).not.toContain(
+          "\uFFFD",
+        );
+      }
     });
 
     it("never splits a 3-byte UTF-8 sequence at the boundary (euro sign)", () => {
@@ -1574,4 +1597,379 @@ describe("pi extension: context injection limits (issue #441)", () => {
       );
     });
   });
+});
+
+describe("pi subagent result handling (#625, #626, #636)", () => {
+  interface SubagentResultInternals {
+    trellisExtension: PiExtensionInternals["trellisExtension"];
+    formatPiOutput: (stdout: string, stderr: string) => string;
+    boundOutput: (text: string, cap?: number) => string;
+  }
+
+  interface SubagentRunDetails {
+    kind: string;
+    runs: {
+      status: string;
+      errorMessage?: string;
+      finalText: string;
+      sawAgentEnd: boolean;
+    }[];
+  }
+
+  const dogfoodExtension = readFileSync(
+    join(process.cwd(), "..", "..", ".pi", "extensions", "trellis", "index.ts"),
+    "utf-8",
+  );
+
+  function loadResultInternals(
+    extensionSource: string,
+    cwd = process.cwd(),
+    env: NodeJS.ProcessEnv = {},
+  ): SubagentResultInternals {
+    const source = `${extensionSource}
+
+export { trellisExtension, formatPiOutput, boundOutput };
+`;
+    return evaluateExtension<SubagentResultInternals>(source, cwd, env);
+  }
+
+  function setupSubagentHarness(
+    extensionSource: string,
+    fakeCliBody: string,
+  ): {
+    root: string;
+    tool: RegisteredPiTool;
+    toolResultHandler: (event: unknown) => unknown;
+    cleanup: () => void;
+  } {
+    const root = createMinimalTrellisRoot();
+    const agentDir = join(root, ".pi", "agents");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "trellis-check.md"),
+      "---\nname: trellis-check\n---\nCheck the task.\n",
+    );
+    const fakeCli = join(root, "fake-pi.cjs");
+    writeFileSync(fakeCli, fakeCliBody);
+
+    const { trellisExtension } = loadResultInternals(extensionSource, root, {
+      TRELLIS_PI_CLI_JS: fakeCli,
+    });
+    let tool: RegisteredPiTool | undefined;
+    const handlers = new Map<string, (event: unknown) => unknown>();
+    trellisExtension({
+      registerTool(registered) {
+        tool = registered as RegisteredPiTool;
+      },
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+    });
+    if (!tool) throw new Error("trellis_subagent was not registered");
+    const toolResultHandler = handlers.get("tool_result");
+    if (!toolResultHandler) throw new Error("tool_result handler missing");
+
+    return {
+      root,
+      tool,
+      toolResultHandler,
+      cleanup: () => rmSync(root, { recursive: true, force: true }),
+    };
+  }
+
+  for (const [label, extensionSource] of [
+    ["template", getExtensionTemplate()],
+    ["dogfood", dogfoodExtension],
+  ] as const) {
+    describe(label, () => {
+      it("marks assistant errorMessage with exit 0 as failed without leaking raw JSONL (#636)", async () => {
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'console.log(JSON.stringify({ type: "turn_start" }));',
+            'for (let i = 0; i < 400; i++) {',
+            '  console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "x".repeat(512) } }));',
+            "}",
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "synthetic upstream failure" } }));',
+            'console.log(JSON.stringify({ type: "agent_end" }));',
+          ].join("\n"),
+        );
+
+        try {
+          const result = await harness.tool.execute(
+            "err-exit-0",
+            { agent: "trellis-check", prompt: "reproduce error" },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs[0]?.status).toBe("failed");
+          expect(result.content[0]?.text).toBe("synthetic upstream failure");
+          expect(result.content[0]?.text).not.toContain("thinking_delta");
+          expect(
+            harness.toolResultHandler({
+              toolName: "trellis_subagent",
+              details: result.details,
+            }),
+          ).toEqual({ isError: true });
+        } finally {
+          harness.cleanup();
+        }
+      });
+
+      it("marks stopReason=aborted with exit 0 as cancelled and halts chain execution (#626)", async () => {
+        const countFileName = "invocations.txt";
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'const fs = require("node:fs");',
+            'const path = require("node:path");',
+            `fs.appendFileSync(path.join(process.cwd(), ${JSON.stringify(countFileName)}), "1\\n");`,
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Request aborted" } }));',
+            'console.log(JSON.stringify({ type: "agent_end" }));',
+          ].join("\n"),
+        );
+
+        try {
+          const result = await harness.tool.execute(
+            "aborted-chain",
+            {
+              agent: "trellis-check",
+              mode: "chain",
+              prompts: ["step 1", "step 2 should not run"],
+            },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs).toHaveLength(1);
+          expect(details.runs[0]?.status).toBe("cancelled");
+          expect(result.content[0]?.text).toBe("Request aborted");
+          expect(
+            readFileSync(join(harness.root, countFileName), "utf-8").trim(),
+          ).toBe("1");
+          expect(
+            harness.toolResultHandler({
+              toolName: "trellis_subagent",
+              details: result.details,
+            }),
+          ).toEqual({ isError: true });
+        } finally {
+          harness.cleanup();
+        }
+      });
+
+      it("recovers as succeeded when a transient assistant error is followed by a successful retry (#626)", async () => {
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "transient rate limit" } }));',
+            'console.log(JSON.stringify({ type: "turn_start" }));',
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "recovered final answer" }] } }));',
+            'console.log(JSON.stringify({ type: "agent_end" }));',
+          ].join("\n"),
+        );
+
+        try {
+          const result = await harness.tool.execute(
+            "retry-recover",
+            { agent: "trellis-check", prompt: "retry test" },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs[0]?.status).toBe("succeeded");
+          expect(details.runs[0]?.errorMessage).toBeUndefined();
+          expect(result.content[0]?.text).toBe("recovered final answer");
+          expect(
+            harness.toolResultHandler({
+              toolName: "trellis_subagent",
+              details: result.details,
+            }),
+          ).toBeUndefined();
+        } finally {
+          harness.cleanup();
+        }
+      });
+
+      it("fails cleanly on exit 0 without agent_end and ignores toolUse transition text (#625)", async () => {
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "I will run the two commands in parallel." }, { type: "toolCall", id: "toolu_1", name: "bash" }] } }));',
+            'console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "toolu_1", toolName: "bash", args: { command: "pnpm test" } }));',
+          ].join("\n"),
+        );
+
+        try {
+          const result = await harness.tool.execute(
+            "missing-agent-end",
+            { agent: "trellis-check", prompt: "premature exit" },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs[0]?.status).toBe("failed");
+          expect(details.runs[0]?.sawAgentEnd).toBe(false);
+          expect(result.content[0]?.text).toContain("before agent_end");
+          expect(result.content[0]?.text).toContain("tool_execution_start");
+          expect(result.content[0]?.text).toContain("1 tool still running");
+          expect(result.content[0]?.text).not.toContain(
+            "I will run the two commands in parallel.",
+          );
+          expect(result.content[0]?.text).not.toContain('"type":"agent_start"');
+          expect(
+            harness.toolResultHandler({
+              toolName: "trellis_subagent",
+              details: result.details,
+            }),
+          ).toEqual({ isError: true });
+        } finally {
+          harness.cleanup();
+        }
+      });
+
+      it("does not dump raw JSONL stdout on non-zero exit with empty stderr (#625, #636)", async () => {
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'for (let i = 0; i < 100; i++) {',
+            '  console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "secret-stream-chunk" } }));',
+            "}",
+            "process.exitCode = 1;",
+          ].join("\n"),
+        );
+
+        try {
+          const result = await harness.tool.execute(
+            "nonzero-no-stderr",
+            { agent: "trellis-check", prompt: "crash mid-stream" },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs[0]?.status).toBe("failed");
+          expect(result.content[0]?.text).toContain(
+            "Subagent exited with code 1",
+          );
+          expect(result.content[0]?.text).not.toContain("secret-stream-chunk");
+          expect(result.content[0]?.text).not.toContain("thinking_delta");
+        } finally {
+          harness.cleanup();
+        }
+      });
+
+      it("returns a concise fallback instead of raw stdout when completed without assistant text (#636)", async () => {
+        const { formatPiOutput } = loadResultInternals(extensionSource);
+        const rawJsonl = [
+          JSON.stringify({ type: "agent_start" }),
+          JSON.stringify({
+            type: "message_end",
+            message: { role: "assistant", stopReason: "stop", content: [] },
+          }),
+          JSON.stringify({ type: "agent_end" }),
+        ].join("\n");
+        expect(formatPiOutput(rawJsonl, "")).toBe(
+          "Subagent completed without a final assistant response.",
+        );
+
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [] } }));',
+            'console.log(JSON.stringify({ type: "agent_end" }));',
+          ].join("\n"),
+        );
+        try {
+          const result = await harness.tool.execute(
+            "empty-final-text",
+            { agent: "trellis-check", prompt: "no assistant text" },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs[0]?.status).toBe("succeeded");
+          expect(result.content[0]?.text).toBe(
+            "Subagent completed without a final assistant response.",
+          );
+        } finally {
+          harness.cleanup();
+        }
+      });
+
+      it("caps oversized final output to 64 KiB with UTF-8-safe truncation (#636)", async () => {
+        const { boundOutput } = loadResultInternals(extensionSource);
+        const multiByte = "中文🎉".repeat(20_000);
+        const bounded = boundOutput(multiByte);
+        expect(Buffer.byteLength(bounded, "utf-8")).toBeLessThanOrEqual(
+          64 * 1024,
+        );
+        expect(bounded).toContain("[Trellis: subagent output truncated at");
+        expect(bounded).not.toContain("\uFFFD");
+
+        const harness = setupSubagentHarness(
+          extensionSource,
+          [
+            'console.log(JSON.stringify({ type: "agent_start" }));',
+            'const big = "日志输出🚀".repeat(12000);',
+            'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: big }] } }));',
+            'console.log(JSON.stringify({ type: "agent_end" }));',
+          ].join("\n"),
+        );
+        try {
+          const result = await harness.tool.execute(
+            "oversized-final",
+            { agent: "trellis-check", prompt: "large output" },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const details = result.details as SubagentRunDetails;
+          expect(details.runs[0]?.status).toBe("succeeded");
+          expect(
+            Buffer.byteLength(result.content[0]?.text ?? "", "utf-8"),
+          ).toBeLessThanOrEqual(64 * 1024);
+          expect(result.content[0]?.text).toContain(
+            "[Trellis: subagent output truncated at",
+          );
+          expect(result.content[0]?.text).not.toContain("\uFFFD");
+
+          const parallelResult = await harness.tool.execute(
+            "oversized-parallel",
+            {
+              agent: "trellis-check",
+              mode: "parallel",
+              prompts: ["part 1", "part 2"],
+            },
+            undefined,
+            undefined,
+            { cwd: harness.root },
+          );
+          const parallelDetails = parallelResult.details as SubagentRunDetails;
+          expect(parallelDetails.runs).toHaveLength(2);
+          expect(
+            parallelDetails.runs.every((r) => r.status === "succeeded"),
+          ).toBe(true);
+          expect(
+            Buffer.byteLength(parallelResult.content[0]?.text ?? "", "utf-8"),
+          ).toBeLessThanOrEqual(64 * 1024);
+          expect(parallelResult.content[0]?.text).not.toContain("\uFFFD");
+        } finally {
+          harness.cleanup();
+        }
+      });
+    });
+  }
 });

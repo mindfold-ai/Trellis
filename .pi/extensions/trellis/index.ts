@@ -17,6 +17,7 @@ import {
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { isUtf8 } from "node:buffer";
+import { StringDecoder } from "node:string_decoder";
 
 // ── Types ──────────────────────────────────────────────────────────────
 type JsonObject = Record<string, unknown>;
@@ -95,6 +96,7 @@ const TRELLIS_AGENT_JSONL: Record<string, string> = {
 const MAX_STDOUT = 8 * 1024 * 1024;
 const MAX_STDERR = 1024 * 1024;
 const MAX_TAIL = 256 * 1024;
+const MAX_FINAL_OUTPUT = 64 * 1024;
 const MAX_LINE_BUFFER = 1024 * 1024;
 const MAX_TOOL_ARG_CHARS = 2048;
 const MAX_TOOLS = 256;
@@ -151,6 +153,9 @@ interface RunState {
   model?: string;
   thinking?: string;
   errorMessage?: string;
+  sawAgentEnd: boolean;
+  lastEventType?: string;
+  lastOutcome?: "succeeded" | "failed" | "cancelled";
 }
 interface ProgressDetails {
   kind: "trellis-subagent-progress";
@@ -250,6 +255,7 @@ function thinkingIntent(text: string) {
 }
 function behaviorSummary(r: RunState) {
   if (r.status === "succeeded") return "Task completed and result returned";
+  if (r.status === "cancelled") return "Task cancelled";
   if (r.status === "failed")
     return "Task failed and error details were retained";
 
@@ -288,13 +294,16 @@ function behaviorSummary(r: RunState) {
 function progressState(d: ProgressDetails) {
   const running = d.runs.filter((r) => r.status === "running").length;
   const failed = d.runs.some((r) => r.status === "failed");
+  const cancelled = d.runs.some((r) => r.status === "cancelled");
   return failed
     ? "failed"
-    : d.final
-      ? "completed"
-      : running
-        ? `${running} running`
-        : "pending";
+    : cancelled
+      ? "cancelled"
+      : d.final
+        ? "completed"
+        : running
+          ? `${running} running`
+          : "pending";
 }
 function progressDone(d: ProgressDetails) {
   return d.runs.filter((r) => r.status !== "pending" && r.status !== "running")
@@ -358,7 +367,9 @@ function renderProgressCard(
   const icon = d.final
     ? d.runs.some((x) => x.status === "failed")
       ? "✗"
-      : "✓"
+      : d.runs.some((x) => x.status === "cancelled")
+        ? "⊘"
+        : "✓"
     : spinner;
   const totalElapsed = fmtDur(
     (d.final ? d.updatedAt : Date.now()) - d.startedAt,
@@ -544,6 +555,16 @@ function extractThinking(content: unknown): string {
     )
     .join("\n");
 }
+function hasToolCall(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (b) => isObj(b) && (b.type === "toolCall" || b.type === "tool_use"),
+  );
+}
+function isToolUseMessage(msg: JsonObject): boolean {
+  const sr = typeof msg.stopReason === "string" ? msg.stopReason : "";
+  return sr === "toolUse" || sr === "tool_use" || hasToolCall(msg.content);
+}
 function newUsage(): Usage {
   return {
     input: 0,
@@ -573,6 +594,7 @@ function newRun(
     stderrTail: "",
     tools: [],
     usage: newUsage(),
+    sawAgentEnd: false,
   };
 }
 function cloneProgress(d: ProgressDetails): ProgressDetails {
@@ -779,10 +801,25 @@ function truncateUtf8(buf: Buffer, cap: number): Buffer {
     if ((lead & 0xe0) === 0xc0) seqLen = 2;
     else if ((lead & 0xf0) === 0xe0) seqLen = 3;
     else if ((lead & 0xf8) === 0xf0) seqLen = 4;
-    // Drop the lead byte too if its full sequence didn't fit.
-    if (i - 1 + seqLen > cap) i--;
+    // Keep the full character when it ends right at cap; otherwise drop its lead byte.
+    if (i - 1 + seqLen <= cap) return buf.subarray(0, cap);
+    return buf.subarray(0, i - 1);
   }
   return buf.subarray(0, i);
+}
+
+function boundOutput(text: string, cap = MAX_FINAL_OUTPUT): string {
+  const buf = Buffer.from(text, "utf-8");
+  if (cap <= 0 || buf.length <= cap) return text;
+  const notice = `\n\n[Trellis: subagent output truncated at ${cap} bytes (${buf.length} bytes total)]`;
+  const noticeBytes = Buffer.byteLength(notice, "utf-8");
+  if (noticeBytes >= cap)
+    return truncateUtf8(
+      Buffer.from(notice.trimStart(), "utf-8"),
+      cap,
+    ).toString("utf-8");
+  const prefix = truncateUtf8(buf, cap - noticeBytes).toString("utf-8");
+  return `${prefix}${notice}`;
 }
 
 function stripInlineComment(value: string): string {
@@ -1288,6 +1325,7 @@ function parseJsonEvent(line: string): JsonObject | null {
 function applyEvent(r: RunState, evt: JsonObject): boolean {
   const type = typeof evt.type === "string" ? evt.type : "";
   if (!type) return false;
+  r.lastEventType = type;
   if (type === "agent_start" || type === "turn_start") {
     r.status = "running";
     r.startedAt ??= Date.now();
@@ -1323,16 +1361,38 @@ function applyEvent(r: RunState, evt: JsonObject): boolean {
     const thinking = extractThinking(msg.content);
     if (thinking) r.thinkingTail = appendTail("", thinking, MAX_TAIL);
     const text = extractText(msg.content);
-    if (text) {
-      r.finalText = text;
-      r.textTail = appendTail("", text, MAX_TAIL);
-    }
+    if (text) r.textTail = appendTail("", text, MAX_TAIL);
     if (typeof msg.model === "string") {
       const parsed = splitModelThinking(msg.model, r.thinking);
       r.model = parsed.model;
       r.thinking = parsed.thinking;
     }
-    if (typeof msg.errorMessage === "string") r.errorMessage = msg.errorMessage;
+    const stopReason =
+      typeof msg.stopReason === "string" ? msg.stopReason : "";
+    const errMsg = str(msg.errorMessage);
+    if (stopReason === "aborted") {
+      r.status = "cancelled";
+      r.lastOutcome = "cancelled";
+      r.errorMessage = errMsg ?? "Subagent aborted";
+      r.finalText = "";
+    } else if (stopReason === "error" || errMsg) {
+      r.status = "failed";
+      r.lastOutcome = "failed";
+      r.errorMessage = errMsg ?? "Subagent failed with assistant error";
+      r.finalText = "";
+    } else if (isToolUseMessage(msg)) {
+      if (r.status === "failed" || r.status === "cancelled")
+        r.status = "running";
+      r.lastOutcome = undefined;
+      r.errorMessage = undefined;
+      r.finalText = "";
+    } else {
+      if (r.status === "failed" || r.status === "cancelled")
+        r.status = "running";
+      r.lastOutcome = "succeeded";
+      r.errorMessage = undefined;
+      r.finalText = text;
+    }
     return true;
   }
   if (type === "tool_execution_start") {
@@ -1369,32 +1429,95 @@ function applyEvent(r: RunState, evt: JsonObject): boolean {
     return true;
   }
   if (type === "agent_end") {
+    r.sawAgentEnd = true;
     r.finishedAt = Date.now();
-    if (r.status === "running" || r.status === "pending")
+    if (r.lastOutcome === "cancelled" || r.status === "cancelled") {
+      r.status = "cancelled";
+    } else if (
+      r.lastOutcome === "failed" ||
+      r.errorMessage ||
+      r.status === "failed"
+    ) {
+      r.status = "failed";
+    } else if (r.status === "running" || r.status === "pending") {
       r.status = "succeeded";
+    }
     return true;
   }
   return false;
 }
 
 function finalize(r: RunState, fallback: string): string {
-  return r.finalText || fallback.trim() || r.stderrTail.trim();
+  return boundOutput(r.finalText || fallback.trim() || r.stderrTail.trim());
+}
+function extractPlainTextDiagnostic(stdout: string): string {
+  const lines: string[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    if (parseJsonEvent(t)) continue;
+    lines.push(t);
+  }
+  return lines.join("\n").trim();
+}
+function buildFailureDiagnostic(
+  r: RunState,
+  code: number | null,
+  stderr: string,
+  stdout = "",
+): string {
+  const parts: string[] = [];
+  const exitLabel = code === null ? "unknown" : String(code);
+  if (code === 0 && !r.sawAgentEnd) {
+    parts.push("Subagent exited (code 0) before agent_end");
+  } else {
+    parts.push(`Subagent exited with code ${exitLabel}`);
+  }
+  if (r.lastEventType) parts.push(`last event: ${r.lastEventType}`);
+  const running = r.tools.filter((t) => t.status === "running");
+  if (running.length > 0) {
+    const names = running
+      .slice(-3)
+      .map((t) => toolBrief(t))
+      .join(", ");
+    parts.push(
+      `${running.length} tool${running.length === 1 ? "" : "s"} still running (${names})`,
+    );
+  } else {
+    const failedTool = [...r.tools].reverse().find((t) => t.status === "failed");
+    if (failedTool) parts.push(`last failed tool: ${toolBrief(failedTool)}`);
+  }
+  const header = parts.join(" — ");
+  const errText = stderr.trim();
+  const plainOut = !errText && stdout ? extractPlainTextDiagnostic(stdout) : "";
+  const detail = errText || plainOut;
+  return detail ? `${header}\n${detail}` : header;
 }
 function formatPiOutput(stdout: string, stderr: string): string {
   let ft = "";
   for (const line of stdout.split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      const evt = JSON.parse(t) as JsonObject;
-      const msg = isObj(evt.message) ? evt.message : null;
-      if (msg?.role === "assistant") {
-        const txt = extractText(msg.content);
-        if (txt) ft = txt;
-      }
-    } catch {}
+    const evt = parseJsonEvent(line);
+    if (!evt) continue;
+    const msg = isObj(evt.message) ? evt.message : null;
+    if (msg?.role !== "assistant") continue;
+    const stopReason =
+      typeof msg.stopReason === "string" ? msg.stopReason : "";
+    if (
+      stopReason === "error" ||
+      stopReason === "aborted" ||
+      str(msg.errorMessage) ||
+      isToolUseMessage(msg)
+    ) {
+      ft = "";
+      continue;
+    }
+    ft = extractText(msg.content);
   }
-  return ft || stdout || stderr;
+  return boundOutput(
+    ft ||
+      stderr.trim() ||
+      "Subagent completed without a final assistant response.",
+  );
 }
 
 // ── Permission-forwarding parent session (issue #610) ───────────
@@ -1514,6 +1637,8 @@ function runPi(
     });
     const stdout = new BBC(MAX_STDOUT);
     const stderr = new BBC(MAX_STDERR);
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let buf = "";
     let settled = false;
     let aborted = false;
@@ -1544,7 +1669,7 @@ function runPi(
     };
     cli.stdout?.on("data", (d: Buffer) => {
       stdout.append(d);
-      buf += d.toString("utf-8");
+      buf += stdoutDecoder.write(d);
       if (buf.length > MAX_LINE_BUFFER) buf = buf.slice(-MAX_LINE_BUFFER);
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
@@ -1554,7 +1679,7 @@ function runPi(
       stderr.append(d);
       state.stderrTail = appendTail(
         state.stderrTail,
-        d.toString("utf-8"),
+        stderrDecoder.write(d),
         MAX_TAIL,
       );
     });
@@ -1569,6 +1694,10 @@ function runPi(
       done({ output: finalize(state, state.errorMessage), failed: true });
     });
     cli.on("close", (code) => {
+      buf += stdoutDecoder.end();
+      const stderrRest = stderrDecoder.end();
+      if (stderrRest)
+        state.stderrTail = appendTail(state.stderrTail, stderrRest, MAX_TAIL);
       if (buf.trim()) processLine(buf);
       const out = stdout.toString();
       const err = stderr.toString();
@@ -1580,7 +1709,33 @@ function runPi(
         done({ output: finalize(state, "cancelled"), failed: true });
         return;
       }
+      if (state.status === "cancelled" || state.lastOutcome === "cancelled") {
+        state.status = "cancelled";
+        const msg = state.errorMessage || "Subagent aborted";
+        state.errorMessage = msg;
+        done({ output: boundOutput(msg), failed: true });
+        return;
+      }
+      if (
+        state.status === "failed" ||
+        state.lastOutcome === "failed" ||
+        state.errorMessage
+      ) {
+        state.status = "failed";
+        const msg =
+          state.errorMessage || buildFailureDiagnostic(state, code, err, out);
+        state.errorMessage = msg;
+        done({ output: boundOutput(msg), failed: true });
+        return;
+      }
       if (code === 0) {
+        if (!state.sawAgentEnd) {
+          state.status = "failed";
+          const msg = buildFailureDiagnostic(state, code, err, out);
+          state.errorMessage = msg;
+          done({ output: boundOutput(msg), failed: true });
+          return;
+        }
         if (state.status === "pending" || state.status === "running")
           state.status = "succeeded";
         done({
@@ -1590,8 +1745,9 @@ function runPi(
         return;
       }
       state.status = "failed";
-      state.errorMessage = err || out || `exit ${code ?? "?"}`;
-      done({ output: finalize(state, state.errorMessage), failed: true });
+      const msg = buildFailureDiagnostic(state, code, err, out);
+      state.errorMessage = msg;
+      done({ output: boundOutput(msg), failed: true });
     });
     cli.stdin?.end(prompt);
   });
@@ -1654,7 +1810,11 @@ async function runSubagent(
     closed = true;
     details.final = true;
     details.updatedAt = Date.now();
-    return { output, details: cloneProgress(details), failed };
+    return {
+      output: boundOutput(output),
+      details: cloneProgress(details),
+      failed,
+    };
   };
 
   try {
