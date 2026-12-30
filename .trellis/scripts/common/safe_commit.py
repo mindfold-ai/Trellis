@@ -141,16 +141,62 @@ def safe_trellis_paths_to_add(
     return paths
 
 
+def _resolve_archived_task_relpaths(
+    repo_root: Path,
+    archive_dir: Path,
+    task_name: str,
+    archived_task_dir: Path | None,
+) -> list[str]:
+    """Return repo-relative POSIX path(s) for a single archived task."""
+    if not archive_dir.is_dir():
+        return []
+
+    resolved_root = repo_root.resolve()
+    resolved_archive = archive_dir.resolve()
+
+    if archived_task_dir is not None:
+        if not archived_task_dir.is_dir():
+            return []
+        resolved_target = archived_task_dir.resolve()
+        if resolved_target == resolved_archive:
+            return []
+        try:
+            resolved_target.relative_to(resolved_archive)
+            return [resolved_target.relative_to(resolved_root).as_posix()]
+        except ValueError:
+            return []
+
+    # Backwards-compat fallback when callers pass task_name without
+    # archived_task_dir: match the exact archived task directory under
+    # archive/ (flat or archive/<YYYY-MM>/<task_name>) without staging the
+    # entire archive root.
+    found: list[str] = []
+    direct = archive_dir / task_name
+    if direct.is_dir():
+        found.append(f"{DIR_WORKFLOW}/{DIR_TASKS}/{DIR_ARCHIVE}/{task_name}")
+    for child in sorted(archive_dir.iterdir()):
+        if not child.is_dir() or child.name == task_name:
+            continue
+        nested = child / task_name
+        if nested.is_dir():
+            found.append(
+                f"{DIR_WORKFLOW}/{DIR_TASKS}/{DIR_ARCHIVE}/{child.name}/{task_name}"
+            )
+    return found
+
+
 def safe_archive_paths_to_add(
     repo_root: Path,
     task_name: str | None = None,
     modified_children: list[str] | None = None,
+    archived_task_dir: Path | None = None,
 ) -> list[str]:
     """Return paths to stage after `task.py archive`.
 
     Scoped to ONLY the paths the archive operation actually touched:
 
-      - the archive subtree (where the freshly-moved task lives)
+      - the specific archived task directory (where the freshly-moved task
+        lives, e.g. `.trellis/tasks/archive/<YYYY-MM>/<task_name>`)
       - the source task directory (for source-side deletes; caller pairs
         this with `git rm --cached` since `git add` won't stage deletes
         for a path that no longer exists in the working tree)
@@ -158,13 +204,13 @@ def safe_archive_paths_to_add(
         the archived parent (parent-children relationship update)
 
     This narrow scope avoids "scope creep" — dirty changes in OTHER
-    active task dirs (parallel-window edits) are NOT bundled into the
-    archive commit. Callers handle each kind of change in its own
+    active or archived task dirs (parallel-window edits) are NOT bundled
+    into the archive commit. Callers handle each kind of change in its own
     commit boundary.
 
     Backwards-compat: with no arguments, the function walks the whole
     `.trellis/tasks/` subtree the old way (active tasks + archive). New
-    callers should always pass `task_name`.
+    callers should always pass `task_name` and `archived_task_dir`.
     """
     paths: list[str] = []
     tasks_dir = repo_root / DIR_WORKFLOW / DIR_TASKS
@@ -174,14 +220,14 @@ def safe_archive_paths_to_add(
     archive_dir = tasks_dir / DIR_ARCHIVE
 
     if task_name is not None:
-        # Narrow scope — only paths that still exist on disk (so
-        # `git add` doesn't choke on the moved-away source). The caller
-        # handles the source-side deletes via `git rm --cached`
-        # explicitly.
-        if archive_dir.is_dir():
-            paths.append(
-                f"{DIR_WORKFLOW}/{DIR_TASKS}/{DIR_ARCHIVE}"
+        # Narrow scope — only the freshly archived task directory (not the
+        # entire archive root) plus any modified children. The caller handles
+        # source-side deletes via `git rm --cached` explicitly.
+        paths.extend(
+            _resolve_archived_task_relpaths(
+                repo_root, archive_dir, task_name, archived_task_dir
             )
+        )
         for child_name in modified_children or []:
             paths.append(f"{DIR_WORKFLOW}/{DIR_TASKS}/{child_name}")
         return paths

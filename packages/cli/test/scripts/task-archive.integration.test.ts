@@ -292,5 +292,161 @@ describe.skipIf(!hasPython())(
       expect(status).toContain(".trellis/tasks/tracked/");
       expect(status).toContain(".trellis/tasks/archive/");
     });
+
+    it("does not sweep unstaged or staged edits from other archived tasks into the archive commit (#630)", () => {
+      makeTask(tmp, "task-other", "other prd\n");
+      makeTask(tmp, "task-second", "second prd\n");
+      git(tmp, "add", "-A");
+      git(tmp, "commit", "-q", "-m", "initial");
+
+      // Archive the first task so it lives under .trellis/tasks/archive/<YYYY-MM>/.
+      runArchive(tmp, "task-other");
+
+      const archiveRoot = path.join(tmp, ".trellis", "tasks", "archive");
+      const [monthDir] = fs.readdirSync(archiveRoot);
+      const otherArchivedDir = path.join(archiveRoot, monthDir, "task-other");
+
+      // Leave an unstaged edit AND a staged file inside the previously archived task.
+      fs.appendFileSync(
+        path.join(otherArchivedDir, "prd.md"),
+        "unrelated note in previously archived task\n",
+      );
+      fs.writeFileSync(
+        path.join(otherArchivedDir, "notes.md"),
+        "staged note in previously archived task\n",
+      );
+      git(tmp, "add", path.join(".trellis", "tasks", "archive", monthDir, "task-other", "notes.md"));
+
+      // Archive the second task.
+      runArchive(tmp, "task-second");
+
+      const lastFiles = git(
+        tmp,
+        "show",
+        "HEAD",
+        "--name-only",
+        "--pretty=format:",
+      )
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      // Only task-second paths belong in the archive commit.
+      expect(lastFiles.filter((f) => f.includes("/task-other/"))).toEqual([]);
+      expect(lastFiles.some((f) => f.includes("/task-second/"))).toBe(true);
+
+      // Both the unstaged edit and the pre-staged file in task-other stay untouched.
+      expect(git(tmp, "diff", "--name-only")).toContain(
+        `.trellis/tasks/archive/${monthDir}/task-other/prd.md`,
+      );
+      expect(git(tmp, "diff", "--cached", "--name-only")).toContain(
+        `.trellis/tasks/archive/${monthDir}/task-other/notes.md`,
+      );
+      expect(git(tmp, "diff", "--cached", "--name-only")).not.toContain(
+        `.trellis/tasks/archive/${monthDir}/task-other/prd.md`,
+      );
+    });
+
+    it("scopes archive commit to the moved task when archiving an untracked task alongside dirty archived tasks (#630)", () => {
+      makeTask(tmp, "task-other", "other prd\n");
+      git(tmp, "add", "-A");
+      git(tmp, "commit", "-q", "-m", "initial");
+
+      runArchive(tmp, "task-other");
+
+      const archiveRoot = path.join(tmp, ".trellis", "tasks", "archive");
+      const [monthDir] = fs.readdirSync(archiveRoot);
+      fs.appendFileSync(
+        path.join(archiveRoot, monthDir, "task-other", "prd.md"),
+        "dirty archived edit\n",
+      );
+
+      // Create an untracked task and archive it without committing it first.
+      makeTask(tmp, "task-untracked", "untracked prd\n");
+      runArchive(tmp, "task-untracked");
+
+      const lastFiles = git(
+        tmp,
+        "show",
+        "HEAD",
+        "--name-only",
+        "--pretty=format:",
+      )
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      expect(lastFiles.filter((f) => f.includes("/task-other/"))).toEqual([]);
+      expect(
+        lastFiles.some((f) =>
+          f.startsWith(`.trellis/tasks/archive/${monthDir}/task-untracked/`),
+        ),
+      ).toBe(true);
+
+      expect(git(tmp, "diff", "--name-only")).toContain(
+        `.trellis/tasks/archive/${monthDir}/task-other/prd.md`,
+      );
+      expect(git(tmp, "diff", "--cached", "--name-only")).toBe("");
+    });
+
+    it("safe_archive_paths_to_add targets only the concrete archived task with or without archived_task_dir (#630)", () => {
+      const olderDir = path.join(
+        tmp,
+        ".trellis",
+        "tasks",
+        "archive",
+        "2026-08",
+        "same-name",
+      );
+      const newerDir = path.join(
+        tmp,
+        ".trellis",
+        "tasks",
+        "archive",
+        "2026-09",
+        "same-name",
+      );
+      const siblingDir = path.join(
+        tmp,
+        ".trellis",
+        "tasks",
+        "archive",
+        "2026-09",
+        "other-task",
+      );
+      fs.mkdirSync(olderDir, { recursive: true });
+      fs.mkdirSync(newerDir, { recursive: true });
+      fs.mkdirSync(siblingDir, { recursive: true });
+
+      const py = [
+        "import json, sys",
+        "from pathlib import Path",
+        "sys.path.insert(0, '.trellis/scripts')",
+        "from common.safe_commit import safe_archive_paths_to_add",
+        "root = Path('.').resolve()",
+        "explicit = safe_archive_paths_to_add(root, task_name='same-name', archived_task_dir=root / '.trellis/tasks/archive/2026-09/same-name')",
+        "fallback = safe_archive_paths_to_add(root, task_name='other-task')",
+        "missing = safe_archive_paths_to_add(root, task_name='does-not-exist')",
+        "print(json.dumps({'explicit': explicit, 'fallback': fallback, 'missing': missing}))",
+      ].join("\n");
+
+      const r = spawnSync("python3", ["-c", py], {
+        cwd: tmp,
+        encoding: "utf-8",
+      });
+      expect(r.status).toBe(0);
+      const parsed = JSON.parse(r.stdout) as {
+        explicit: string[];
+        fallback: string[];
+        missing: string[];
+      };
+      expect(parsed.explicit).toEqual([
+        ".trellis/tasks/archive/2026-09/same-name",
+      ]);
+      expect(parsed.fallback).toEqual([
+        ".trellis/tasks/archive/2026-09/other-task",
+      ]);
+      expect(parsed.missing).toEqual([]);
+    });
   },
 );
